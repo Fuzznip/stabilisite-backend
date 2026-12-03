@@ -433,7 +433,8 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
         quantity=submission.quantity,
         value=submission.totalValue,
         date=datetime.now(timezone.utc),
-        request_id=submission.request_id
+        request_id=submission.request_id,
+        party=submission.party
     )
     db.session.add(action)
     db.session.commit()

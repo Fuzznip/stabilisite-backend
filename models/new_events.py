@@ -102,6 +102,7 @@ class Action(db.Model, Serializer):
     date = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     request_id = db.Column(db.String(255), nullable=True, unique=True)
+    party = db.Column(ARRAY(db.String), nullable=True)  # RSNs from Dink's extra.party (raids only); NULL when not sent
 
     # Relationships
     challenge_proofs = db.relationship('ChallengeProof', back_populates='action', cascade='all, delete-orphan')
