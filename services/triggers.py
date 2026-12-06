@@ -50,7 +50,7 @@ def triggers_for_events(event_ids: list) -> list[Trigger]:
         return []
 
     trigger_ids: set = set()
-    for resolve in (_bingo_trigger_ids, _conquest_trigger_ids, _botw_trigger_ids, _clog_trigger_ids):
+    for resolve in (_bingo_trigger_ids, _conquest_trigger_ids, _botw_trigger_ids, _clog_trigger_ids, _raids_trigger_ids):
         trigger_ids.update(resolve(event_ids))
 
     if not trigger_ids:
@@ -131,3 +131,11 @@ def _clog_trigger_ids(event_ids: list) -> set:
         .all()
     )
     return {r[0] for r in rows}
+
+
+def _raids_trigger_ids(event_ids: list) -> set:
+    """Raid KC modes and raid uniques hang directly off the event."""
+    from models.new_events import RaidDropRule, RaidKcRule
+    ids = {r[0] for r in db.session.query(RaidKcRule.trigger_id).filter(RaidKcRule.event_id.in_(event_ids)).all()}
+    ids |= {r[0] for r in db.session.query(RaidDropRule.trigger_id).filter(RaidDropRule.event_id.in_(event_ids)).all()}
+    return ids

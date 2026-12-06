@@ -492,3 +492,151 @@ class EventLog(db.Model, Serializer):
 
     def serialize(self):
         return Serializer.serialize(self)
+
+
+# =========================================
+# RAIDS EVENT MODELS (Raid Forever)
+# =========================================
+#
+# A raids event scores teams on raid clears and raid purples. Unlike the other
+# v2 types it does not hang progress off Challenge/ChallengeStatus: one clear
+# credits every teammate in the party at once, and a drop can carry a bounty,
+# neither of which a per-challenge counter can express. Point values live on the
+# rule rows and standings are summed at read time, so an edit mid-event
+# corrects every score already earned.
+
+class RaidKcRule(db.Model, Serializer):
+    """One scoring raid mode: its Dink KC trigger and base points per player."""
+    __tablename__ = 'raid_kc_rules'
+    __table_args__ = (
+        db.UniqueConstraint('event_id', 'trigger_id', name='raid_kc_rules_unique_trigger'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.events.id', ondelete='CASCADE'), nullable=False, index=True)
+    raid = db.Column(db.String(20), nullable=False)  # 'cox', 'tob', 'toa', 'tfa'
+    mode = db.Column(db.String(50), nullable=False)
+    trigger_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.triggers.id', ondelete='RESTRICT'), nullable=False)
+    points = db.Column(db.Integer, nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    trigger = db.relationship('Trigger')
+
+    def serialize(self):
+        return Serializer.serialize(self)
+
+
+class RaidDropRule(db.Model, Serializer):
+    """One scoring raid unique and what it is worth to the recipient's team."""
+    __tablename__ = 'raid_drop_rules'
+    __table_args__ = (
+        db.UniqueConstraint('event_id', 'trigger_id', name='raid_drop_rules_unique_trigger'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.events.id', ondelete='CASCADE'), nullable=False, index=True)
+    raid = db.Column(db.String(20), nullable=False)
+    trigger_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.triggers.id', ondelete='RESTRICT'), nullable=False)
+    points = db.Column(db.Integer, nullable=False)
+    display_order = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    trigger = db.relationship('Trigger')
+
+    def serialize(self):
+        return Serializer.serialize(self)
+
+
+class RaidBountyWindow(db.Model, Serializer):
+    """A six-hour slot during which one raid is featured for the purple bounty."""
+    __tablename__ = 'raid_bounty_windows'
+    __table_args__ = (
+        db.UniqueConstraint('event_id', 'sequence', name='raid_bounty_windows_unique_sequence'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.events.id', ondelete='CASCADE'), nullable=False, index=True)
+    sequence = db.Column(db.Integer, nullable=False)
+    raid = db.Column(db.String(20), nullable=False)
+    starts_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    ends_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+    def serialize(self):
+        return Serializer.serialize(self)
+
+
+class RaidClear(db.Model, Serializer):
+    """One raid completion, however many party members reported it.
+
+    `party` is the normalised union of every party list that was folded into
+    this clear, so a teammate without Dink still gets credited as long as anyone
+    in the party submitted.
+    """
+    __tablename__ = 'raid_clears'
+    __table_args__ = (
+        db.Index('idx_raid_clears_lookup', 'event_id', 'kc_rule_id', 'completed_at'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.events.id', ondelete='CASCADE'), nullable=False)
+    kc_rule_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.raid_kc_rules.id', ondelete='CASCADE'), nullable=False)
+    raid = db.Column(db.String(20), nullable=False)
+    party = db.Column(ARRAY(db.String), nullable=False, server_default='{}')
+    completed_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+    def serialize(self):
+        return Serializer.serialize(self)
+
+
+class RaidClearSubmission(db.Model, Serializer):
+    """Which Dink submissions were folded into a clear. Makes replays no-ops."""
+    __tablename__ = 'raid_clear_submissions'
+    __table_args__ = {'schema': 'new_stability'}
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clear_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.raid_clears.id', ondelete='CASCADE'), nullable=False, index=True)
+    action_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.actions.id', ondelete='CASCADE'), nullable=False, unique=True)
+
+
+class RaidClearCredit(db.Model, Serializer):
+    """A teammate who was on a clear. Base points + party bonus per credit."""
+    __tablename__ = 'raid_clear_credits'
+    __table_args__ = (
+        db.UniqueConstraint('clear_id', 'user_id', name='raid_clear_credits_unique_player'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clear_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.raid_clears.id', ondelete='CASCADE'), nullable=False, index=True)
+    team_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.teams.id', ondelete='CASCADE'), nullable=False)
+    user_id = db.Column(UUID(as_uuid=True), db.ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+
+
+class RaidDrop(db.Model, Serializer):
+    """A scoring unique, credited to the recipient's team.
+
+    `bounty_window_id` is set when this drop claimed that window's bounty for the
+    team; the partial unique index makes a second claim impossible.
+    """
+    __tablename__ = 'raid_drops'
+    __table_args__ = (
+        db.UniqueConstraint('action_id', 'drop_rule_id', name='raid_drops_unique_action'),
+        db.Index('raid_drops_one_bounty_per_team', 'bounty_window_id', 'team_id', unique=True,
+                 postgresql_where=db.text('bounty_window_id IS NOT NULL')),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.events.id', ondelete='CASCADE'), nullable=False, index=True)
+    drop_rule_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.raid_drop_rules.id', ondelete='CASCADE'), nullable=False)
+    team_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.teams.id', ondelete='CASCADE'), nullable=False)
+    user_id = db.Column(UUID(as_uuid=True), db.ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    action_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.actions.id', ondelete='CASCADE'), nullable=False)
+    bounty_window_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.raid_bounty_windows.id', ondelete='SET NULL'), nullable=True)
+    teammates_in_party = db.Column(db.Integer, nullable=False, default=1)
+    img_path = db.Column(db.String(512))
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
