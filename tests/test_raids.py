@@ -22,7 +22,8 @@ from event_handlers.event_handler import EventSubmission
 from event_handlers.raids.handler import raids_handler
 from models.models import Users
 from models.new_events import (
-    Event, RaidBountyWindow, RaidClear, RaidClearCredit, RaidDrop, Team, TeamMember,
+    Event, RaidBountyWindow, RaidClear, RaidClearCredit, RaidDrop, RaidDropRule, Team, TeamMember,
+    Trigger,
 )
 from services import raids_rules as rules
 from services import raids_service
@@ -358,3 +359,28 @@ def test_endpoints(world):
     assert len(bounties['windows']) == 9   # 49 hours of event → 9 six-hour windows
     assert client.post(f"/v2/events/{event.id}/raids/setup").status_code == 409
     assert client.post(f"/v2/events/{event.id}/raids/schedule").status_code == 409   # already started
+
+
+def test_drop_rule_can_be_repointed_to_another_trigger(world):
+    event, _, users = world
+    client = app.test_client()
+    rule = (RaidDropRule.query.join(Trigger, Trigger.id == RaidDropRule.trigger_id)
+            .filter(RaidDropRule.event_id == event.id, Trigger.name == "Ascension crossbows").one())
+    other = Trigger(name="Ascension crossbow (test alias)", source=None, type='DROP')
+    db.session.add(other)
+    db.session.commit()
+
+    res = client.put(f"/v2/raids/drop-rules/{rule.id}", json={"trigger_id": str(other.id)})
+    assert res.status_code == 200
+    assert res.get_json()['points'] == 200          # points untouched
+
+    loot("Alpha One", "Ascension crossbow (test alias)", source="Fractured Archive")
+    team_a = TeamMember.query.filter_by(user_id=users["Alpha One"].id).first().team_id
+    assert next(s for s in raids_service.standings(event.id)['standings']
+                if s['team_id'] == str(team_a))['raids']['tfa']['drop_points'] == 200
+
+    taken = RaidDropRule.query.filter(RaidDropRule.event_id == event.id, RaidDropRule.id != rule.id).first()
+    assert client.put(f"/v2/raids/drop-rules/{rule.id}",
+                      json={"trigger_id": str(taken.trigger_id)}).status_code == 409
+    assert client.put(f"/v2/raids/drop-rules/{rule.id}", json={}).status_code == 400
+    assert client.put(f"/v2/raids/drop-rules/{rule.id}", json={"points": 250}).get_json()['points'] == 250
