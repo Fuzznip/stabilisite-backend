@@ -62,11 +62,12 @@ RAIDS: dict[str, dict] = {
     'tfa': {
         'name': 'The Fractured Archive',
         'kc': [
-            {'trigger': 'The Fractured Archive', 'mode': 'Normal', 'points': 11},
+            {'trigger': 'Fractured Archive', 'mode': 'Normal', 'points': 11},
         ],
-        # Names from the wiki's reward list; confirm against a real Dink payload.
+        # Horn of Bran and Zorya's tome (uncharged) confirmed from live Dink logs;
+        # the rest are the wiki's reward names and still need a real payload.
         'drops': {
-            200: ["Archivist's folio", 'Horn of Bran', "Zorya's tome", 'Rondache', 'Ascension crossbow'],
+            200: ["Archivist's folio", 'Horn of Bran', "Zorya's tome (uncharged)", 'Rondache', 'Ascension crossbow'],
             600: ['Obligator', 'Orion'],
         },
     },

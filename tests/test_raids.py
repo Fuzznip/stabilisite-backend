@@ -215,7 +215,7 @@ def test_manual_kc_without_party_is_ignored(world):
 
 def test_empty_party_counts_as_solo(world):
     event, teams, _ = world
-    kc("Alpha One", "The Fractured Archive", [])
+    kc("Alpha One", "Fractured Archive", [])
     assert team_row(event, teams["Team A"])['raids']['tfa']['kc_points'] == 11
 
 
@@ -308,8 +308,8 @@ def test_replayed_drop_scores_once(world):
 
 def test_standings_scale_to_smallest_roster(world):
     event, teams, _ = world
-    kc("Alpha One", "The Fractured Archive", ["Alpha One"])          # 11 raw for A (5 players)
-    kc("Bravo One", "The Fractured Archive", ["Bravo One"])          # 11 raw for B (4 players)
+    kc("Alpha One", "Fractured Archive", ["Alpha One"])          # 11 raw for A (5 players)
+    kc("Bravo One", "Fractured Archive", ["Bravo One"])          # 11 raw for B (4 players)
     data = raids_service.standings(event.id)
     assert data['smallest_roster'] == 4
     a = team_row(event, teams["Team A"])
