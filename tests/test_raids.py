@@ -384,3 +384,19 @@ def test_drop_rule_can_be_repointed_to_another_trigger(world):
                       json={"trigger_id": str(taken.trigger_id)}).status_code == 409
     assert client.put(f"/v2/raids/drop-rules/{rule.id}", json={}).status_code == 400
     assert client.put(f"/v2/raids/drop-rules/{rule.id}", json={"points": 250}).get_json()['points'] == 250
+
+
+def test_reset_wipes_progress_but_keeps_setup(world):
+    event, teams, _ = world
+    client = app.test_client()
+    kc("Alpha One", "Theatre of Blood", ["Alpha One", "Alpha Two", "Alpha Three"])
+    loot("Alpha One", "Ghrazi rapier", ["Alpha One", "Alpha Two", "Alpha Three"])
+    assert team_row(event, teams["Team A"])['raw_points'] > 0
+
+    assert client.post(f"/v2/events/{event.id}/raids/reset", json={}).status_code == 400
+    res = client.post(f"/v2/events/{event.id}/raids/reset", json={"confirm": str(event.id)})
+    assert res.status_code == 200
+    assert res.get_json() == {'clears_deleted': 1, 'drops_deleted': 1}
+    assert team_row(event, teams["Team A"])['raw_points'] == 0
+    assert RaidClear.query.filter_by(event_id=event.id).count() == 0
+    assert RaidDropRule.query.filter_by(event_id=event.id).count() > 0

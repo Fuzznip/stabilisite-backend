@@ -2,6 +2,7 @@
 
 Setup:   POST /v2/events/<id>/raids/setup      seed rules + bounty schedule
          POST /v2/events/<id>/raids/schedule   reshuffle the bounty schedule
+         POST /v2/events/<id>/raids/reset       {confirm: <event id>}  (wipe progress)
          PUT  /v2/raids/kc-rules/<id>          {points}
          PUT  /v2/raids/drop-rules/<id>        {points?, trigger_id?}
          PUT  /v2/raids/bounty-windows/<id>    {raid}
@@ -14,7 +15,10 @@ from datetime import datetime, timezone
 from app import app, db
 from flask import jsonify, request
 from helper.helpers import ModelEncoder
-from models.new_events import Event, RaidBountyWindow, RaidDropRule, RaidKcRule, Trigger
+from models.new_events import (
+    Event, RaidBountyWindow, RaidClear, RaidClearCredit, RaidClearSubmission, RaidDrop, RaidDropRule,
+    RaidKcRule, Trigger,
+)
 from services import raids_rules as rules
 from services import raids_service
 
@@ -70,6 +74,26 @@ def reshuffle_raids_schedule(event_id):
         return jsonify({'error': 'Event has started; pass force=true to reshuffle anyway'}), 409
     raids_service.build_schedule(event, seed=data.get('seed'))
     return _ok({'windows': raids_service.bounty_schedule(event.id)})
+
+
+@app.route('/v2/events/<event_id>/raids/reset', methods=['POST'])
+def reset_raids_progress(event_id):
+    """Wipe every clear, credit and drop scored for the event (e.g. after a test
+    run). Rules, teams and bounty windows stay. Body must be {"confirm": <event id>}."""
+    event, err = _require_raids_event(event_id)
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if str(data.get('confirm')) != str(event.id):
+        return jsonify({'error': 'Pass {"confirm": "<event id>"} to wipe this event\'s progress'}), 400
+    drops = RaidDrop.query.filter_by(event_id=event.id).delete(synchronize_session=False)
+    clear_ids = [c.id for c in RaidClear.query.with_entities(RaidClear.id).filter_by(event_id=event.id)]
+    if clear_ids:
+        RaidClearCredit.query.filter(RaidClearCredit.clear_id.in_(clear_ids)).delete(synchronize_session=False)
+        RaidClearSubmission.query.filter(RaidClearSubmission.clear_id.in_(clear_ids)).delete(synchronize_session=False)
+    clears = RaidClear.query.filter_by(event_id=event.id).delete(synchronize_session=False)
+    db.session.commit()
+    return _ok({'clears_deleted': clears, 'drops_deleted': drops})
 
 
 @app.route('/v2/raids/kc-rules/<rule_id>', methods=['PUT'])
