@@ -68,7 +68,7 @@ RAIDS: dict[str, dict] = {
         # the rest are the wiki's reward names and still need a real payload.
         'drops': {
             200: ["Archivist's folio", 'Horn of Bran', "Zorya's tome (uncharged)", 'Rondache', 'Ascension crossbow'],
-            600: ['Obligator', 'Orion'],
+            600: ['Obligator (uncharged)', 'Orion'],
         },
     },
 }
