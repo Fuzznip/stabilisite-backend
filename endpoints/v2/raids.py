@@ -37,7 +37,7 @@ def _points_from(data):
 
 
 def _ok(payload, status=200):
-    return json.dumps(payload, cls=ModelEncoder), status
+    return json.dumps(payload, cls=ModelEncoder), status, {'Content-Type': 'application/json'}
 
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
