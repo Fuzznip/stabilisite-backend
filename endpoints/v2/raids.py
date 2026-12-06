@@ -3,17 +3,18 @@
 Setup:   POST /v2/events/<id>/raids/setup      seed rules + bounty schedule
          POST /v2/events/<id>/raids/schedule   reshuffle the bounty schedule
          PUT  /v2/raids/kc-rules/<id>          {points}
-         PUT  /v2/raids/drop-rules/<id>        {points}
+         PUT  /v2/raids/drop-rules/<id>        {points?, trigger_id?}
          PUT  /v2/raids/bounty-windows/<id>    {raid}
 Reads:   GET  /v2/events/<id>/raids/config | standings | players | bounties | recent
 """
 import json
+import uuid
 from datetime import datetime, timezone
 
 from app import app, db
 from flask import jsonify, request
 from helper.helpers import ModelEncoder
-from models.new_events import Event, RaidBountyWindow, RaidDropRule, RaidKcRule
+from models.new_events import Event, RaidBountyWindow, RaidDropRule, RaidKcRule, Trigger
 from services import raids_rules as rules
 from services import raids_service
 
@@ -86,13 +87,36 @@ def update_raid_kc_rule(rule_id):
 
 @app.route('/v2/raids/drop-rules/<rule_id>', methods=['PUT'])
 def update_raid_drop_rule(rule_id):
+    """Change a drop's points, or point it at another item trigger (e.g. when
+    Dink's item name differs from the one set up). Both keys are optional."""
     rule = RaidDropRule.query.get(rule_id)
     if not rule:
         return jsonify({'error': 'Rule not found'}), 404
-    points, err = _points_from(request.get_json(silent=True))
-    if err:
-        return err
-    rule.points = points
+    data = request.get_json(silent=True) or {}
+    if 'points' not in data and 'trigger_id' not in data:
+        return jsonify({'error': 'points or trigger_id is required'}), 400
+
+    if 'points' in data:
+        points, err = _points_from(data)
+        if err:
+            return err
+        rule.points = points
+
+    if 'trigger_id' in data:
+        try:
+            trigger_id = uuid.UUID(str(data['trigger_id']))
+        except ValueError:
+            return jsonify({'error': 'trigger_id must be a UUID'}), 400
+        trigger = Trigger.query.get(trigger_id)
+        if not trigger:
+            return jsonify({'error': 'Trigger not found'}), 404
+        clash = RaidDropRule.query.filter(RaidDropRule.event_id == rule.event_id,
+                                          RaidDropRule.trigger_id == trigger_id,
+                                          RaidDropRule.id != rule.id).first()
+        if clash:
+            return jsonify({'error': 'Another drop in this event already uses that trigger'}), 409
+        rule.trigger_id = trigger_id
+
     db.session.commit()
     return _ok(rule.serialize())
 
