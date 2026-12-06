@@ -67,7 +67,7 @@ RAIDS: dict[str, dict] = {
         # Horn of Bran and Zorya's tome (uncharged) confirmed from live Dink logs;
         # the rest are the wiki's reward names and still need a real payload.
         'drops': {
-            200: ["Archivist's folio", 'Horn of Bran', "Zorya's tome (uncharged)", 'Rondache', 'Ascension crossbow'],
+            200: ["Archivist's folio", 'Horn of Bran', "Zorya's tome (uncharged)", 'Rondache', 'Ascension crossbows'],
             600: ['Obligator (uncharged)', 'Orion'],
         },
     },
