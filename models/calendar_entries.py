@@ -7,7 +7,7 @@ import datetime
 # Planned clan events for the home-page calendar. Deliberately separate from
 # new_stability.events: several handlers pick "the" active event without a type
 # filter, so a planning row there could hijack scoring.
-CALENDAR_TYPES = ('bingo', 'conquest', 'botw', 'clog', 'adhoc')
+CALENDAR_TYPES = ('bingo', 'conquest', 'botw', 'clog', 'raids', 'adhoc')
 
 
 def _now():
