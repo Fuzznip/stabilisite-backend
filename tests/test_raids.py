@@ -223,6 +223,23 @@ def test_partyless_teammates_seconds_apart_are_one_clear(world):
     assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
 
 
+def test_bounty_when_purple_lands_before_teammates_partyless_kcs(world):
+    """Recipient's solo KC, then the purple, then two teammates' party-less KCs."""
+    event, teams, _ = world
+    feature(event, 'cox')
+    kc("Alpha One", "Chambers of Xeric", [])
+    loot("Alpha One", "Dragon claws", [], source="Chambers of Xeric")
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 0
+    kc("Alpha Two", "Chambers of Xeric", [])
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 0
+    kc("Alpha Three", "Chambers of Xeric", [])
+    row = team_row(event, teams["Team A"])['raids']['cox']
+    assert row['bounty_points'] == 100
+    assert row['clears'] == 3
+    kc("Alpha Four", "Chambers of Xeric", [])   # a fourth joins; still one bounty
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
+
+
 def test_separate_parties_make_separate_clears(world):
     event, _, _ = world
     kc("Alpha One", "Chambers of Xeric", ["Alpha One", "Alpha Two"])
