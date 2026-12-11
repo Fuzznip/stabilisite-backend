@@ -136,7 +136,11 @@ def _score_clear(event, submission, now) -> list[NotificationResponse]:
         .order_by(RaidClear.completed_at.desc())
         .all()
     )
-    clear = next((c for c in recent if set(c.party) & set(party)), None)
+    # Every recent clear this party touches is the same raid. Members whose
+    # Dink sends no party list land first as one-person clears; the submission
+    # that carries the full list must absorb all of them, not just the first.
+    overlapping = [c for c in recent if set(c.party) & set(party)]
+    clear = _merge_clears(overlapping) if overlapping else None
 
     if clear:
         merged = sorted(set(clear.party) | set(party))
@@ -169,6 +173,28 @@ def _score_clear(event, submission, now) -> list[NotificationResponse]:
     # Clears are deliberately silent: a busy evening is hundreds of them, and the
     # page's activity feed shows every one. Only drops are announced.
     return []
+
+
+def _merge_clears(clears: list[RaidClear]) -> RaidClear:
+    """Fold several clears of one raid into the earliest, moving their
+    submissions and credits across, and return it."""
+    keep = min(clears, key=lambda c: c.completed_at)
+    credited = {c.user_id for c in RaidClearCredit.query.filter_by(clear_id=keep.id).all()}
+    for other in clears:
+        if other.id == keep.id:
+            continue
+        RaidClearSubmission.query.filter_by(clear_id=other.id).update({'clear_id': keep.id})
+        for credit in RaidClearCredit.query.filter_by(clear_id=other.id).all():
+            if credit.user_id in credited:
+                db.session.delete(credit)
+            else:
+                credit.clear_id = keep.id
+                credited.add(credit.user_id)
+        keep.party = sorted(set(keep.party) | set(other.party))
+        db.session.flush()
+        db.session.delete(other)
+    db.session.flush()
+    return keep
 
 
 # ── Drops ─────────────────────────────────────────────────────────────────────
