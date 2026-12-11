@@ -190,6 +190,24 @@ def test_party_lists_merge_when_they_disagree(world):
     assert team_row(event, teams["Team A"])['raids']['cox']['bonus_points'] == 3 * 3
 
 
+def test_partyless_kcs_before_the_full_party_fold_into_one_clear(world):
+    """Live CoX: two members' Dink sent no party and landed first as solo
+    clears; the full-party KC 100ms later must absorb both."""
+    event, teams, _ = world
+    kc("Alpha One", "Chambers of Xeric", [])
+    kc("Alpha Two", "Chambers of Xeric", [])
+    assert RaidClear.query.filter_by(event_id=event.id).count() == 2
+    kc("Alpha Three", "Chambers of Xeric", ["Alpha One", "Alpha Two", "Alpha Three"])
+    kc("Alpha One", "Chambers of Xeric", [])   # a late party-less KC joins too
+
+    clear = RaidClear.query.filter_by(event_id=event.id).one()
+    assert sorted(clear.party) == ["alpha one", "alpha three", "alpha two"]
+    assert RaidClearCredit.query.filter_by(clear_id=clear.id).count() == 3
+    row = team_row(event, teams["Team A"])['raids']['cox']
+    assert row['clears'] == 3                 # one clear, credited to 3 players
+    assert row['bonus_points'] == 3 * 3
+
+
 def test_separate_parties_make_separate_clears(world):
     event, _, _ = world
     kc("Alpha One", "Chambers of Xeric", ["Alpha One", "Alpha Two"])
