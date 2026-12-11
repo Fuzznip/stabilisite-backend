@@ -336,6 +336,9 @@ def test_players_and_recent_feed(world):
     feed = raids_service.recent(event.id)
     kinds = sorted(e['kind'] for e in feed['items'])
     assert kinds == ['clear', 'drop']
+    drops_only = raids_service.recent(event.id, kind='drop')
+    assert [e['kind'] for e in drops_only['items']] == ['drop'] and drops_only['total'] == 1
+    assert [e['kind'] for e in raids_service.recent(event.id, kind='clear')['items']] == ['clear']
     clear = next(e for e in feed['items'] if e['kind'] == 'clear')
     assert clear['players'] == ["Alpha One", "Alpha Three", "Alpha Two"]
     assert clear['points_each'] == 12
@@ -354,6 +357,8 @@ def test_endpoints(world):
     assert client.get(f"/v2/events/{event.id}/raids/standings").status_code == 200
     assert client.get(f"/v2/events/{event.id}/raids/players").status_code == 200
     assert client.get(f"/v2/events/{event.id}/raids/recent").status_code == 200
+    assert client.get(f"/v2/events/{event.id}/raids/recent?kind=drop").status_code == 200
+    assert client.get(f"/v2/events/{event.id}/raids/recent?kind=nope").status_code == 400
     assert client.get(f"/v2/events/{event.id}/raids/config").status_code == 200
     bounties = client.get(f"/v2/events/{event.id}/raids/bounties").get_json()
     assert len(bounties['windows']) == 9   # 49 hours of event → 9 six-hour windows

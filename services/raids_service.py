@@ -301,8 +301,9 @@ def players(event_id) -> list[dict]:
     return out
 
 
-def recent(event_id, page: int = 1, per_page: int = 20, team_id=None) -> dict:
-    """Newest-first feed: one entry per team per clear, and one per drop."""
+def recent(event_id, page: int = 1, per_page: int = 20, team_id=None, kind=None) -> dict:
+    """Newest-first feed: one entry per team per clear, and one per drop.
+    `kind` ('clear' or 'drop') keeps only that kind, before paging."""
     teams = {t.id: t for t in Team.query.filter_by(event_id=event_id).all()}
     names = dict(db.session.query(Users.id, Users.runescape_name)
                  .join(TeamMember, TeamMember.user_id == Users.id)
@@ -332,6 +333,8 @@ def recent(event_id, page: int = 1, per_page: int = 20, team_id=None) -> dict:
 
     if team_id:
         entries = [e for e in entries if e['team_id'] == str(team_id)]
+    if kind:
+        entries = [e for e in entries if e['kind'] == kind]
     for e in entries:
         team = teams.get(_uuid(e['team_id']))
         e['team_name'] = team.name if team else None

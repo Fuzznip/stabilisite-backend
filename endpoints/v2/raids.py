@@ -5,7 +5,7 @@ Setup:   POST /v2/events/<id>/raids/setup      seed rules + bounty schedule
          PUT  /v2/raids/kc-rules/<id>          {points}
          PUT  /v2/raids/drop-rules/<id>        {points?, trigger_id?}
          PUT  /v2/raids/bounty-windows/<id>    {raid}
-Reads:   GET  /v2/events/<id>/raids/config | standings | players | bounties | recent
+Reads:   GET  /v2/events/<id>/raids/config | standings | players | bounties | recent[?kind=clear|drop]
 """
 import json
 import uuid
@@ -179,4 +179,7 @@ def get_raids_recent(event_id):
     page = max(1, request.args.get('page', 1, type=int))
     per_page = min(100, max(1, request.args.get('per_page', 20, type=int)))
     team_id = request.args.get('team_id') or None
-    return _ok(raids_service.recent(event.id, page=page, per_page=per_page, team_id=team_id))
+    kind = request.args.get('kind') or None
+    if kind not in (None, 'clear', 'drop'):
+        return jsonify({'error': "kind must be 'clear' or 'drop'"}), 400
+    return _ok(raids_service.recent(event.id, page=page, per_page=per_page, team_id=team_id, kind=kind))
