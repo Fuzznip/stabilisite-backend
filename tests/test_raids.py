@@ -308,6 +308,30 @@ def test_no_bounty_with_two_teammates_or_wrong_raid(world):
     assert row['totals']['drop_points'] == 800
 
 
+def test_bounty_uses_the_clear_when_loot_has_no_party(world):
+    event, teams, _ = world
+    feature(event, 'cox')
+    party = ["Alpha One", "Alpha Two", "Alpha Three", "Bravo One"]
+    kc("Alpha One", "Chambers of Xeric Challenge Mode", [])
+    kc("Alpha Two", "Chambers of Xeric Challenge Mode", party)
+    notes = loot("Alpha One", "Dragon claws", [], source="Chambers of Xeric")
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
+    assert notes and "bounty" in notes[0].description
+
+
+def test_bounty_awarded_when_the_full_party_kc_arrives_after_the_loot(world):
+    event, teams, _ = world
+    feature(event, 'cox')
+    kc("Alpha One", "Chambers of Xeric", [])
+    loot("Alpha One", "Dragon claws", [], source="Chambers of Xeric")
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 0
+    kc("Alpha Two", "Chambers of Xeric", ["Alpha One", "Alpha Two", "Alpha Three"])
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
+    # Only once per window.
+    kc("Alpha Four", "Chambers of Xeric", ["Alpha One", "Alpha Four", "Alpha Five"])
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
+
+
 def test_pet_reported_twice_scores_once(world):
     event, teams, _ = world
     loot("Alpha One", "Olmlet", ["Alpha One"], source="Chambers of Xeric")

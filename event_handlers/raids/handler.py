@@ -167,6 +167,7 @@ def _score_clear(event, submission, now) -> list[NotificationResponse]:
         credited.add(user_id)
         added += 1
 
+    _award_late_bounties(event, clear, now)
     db.session.commit()
     logging.info(f"[RAIDS] clear {clear.id} ({rule.mode} {rule.raid}) from {submission.rsn}: "
                  f"+{added} credits, party={clear.party}")
@@ -195,6 +196,60 @@ def _merge_clears(clears: list[RaidClear]) -> RaidClear:
         db.session.delete(other)
     db.session.flush()
     return keep
+
+
+def _award_late_bounties(event, clear, now) -> None:
+    """Give the bounty to a drop that arrived before its clear showed 3+ teammates.
+
+    A purple can land while the recipient's clear still holds only them (their
+    own party-less KC); the full party arrives with a teammate's KC. Bounties
+    found this way are recorded without a second Discord post.
+    """
+    window = raids_service.current_window(event.id, now)
+    if not window or window.raid != clear.raid:
+        return
+    by_team: dict = {}
+    for credit in RaidClearCredit.query.filter_by(clear_id=clear.id).all():
+        by_team.setdefault(credit.team_id, []).append(credit.user_id)
+    for team_id, user_ids in by_team.items():
+        if len(user_ids) < rules.BOUNTY_MIN_TEAMMATES:
+            continue
+        _lock(f"raids:{event.id}:team:{team_id}")
+        if RaidDrop.query.filter_by(bounty_window_id=window.id, team_id=team_id).first():
+            continue
+        drop = (
+            RaidDrop.query
+            .join(RaidDropRule, RaidDropRule.id == RaidDrop.drop_rule_id)
+            .filter(RaidDrop.event_id == event.id,
+                    RaidDrop.team_id == team_id,
+                    RaidDrop.user_id.in_(user_ids),
+                    RaidDrop.bounty_window_id.is_(None),
+                    RaidDropRule.raid == clear.raid,
+                    RaidDrop.created_at >= max(window.starts_at, now - rules.CLEAR_DEDUPE_WINDOW))
+            .order_by(RaidDrop.created_at)
+            .first()
+        )
+        if drop:
+            drop.bounty_window_id = window.id
+            drop.teammates_in_party = max(drop.teammates_in_party, len(user_ids))
+            logging.info(f"[RAIDS] late bounty for team {team_id} on drop {drop.id}")
+
+
+def _clear_teammates(event_id, raid, user_id, team_id, now) -> int:
+    """Own-team players on the recipient's most recent clear of this raid."""
+    clear = (
+        RaidClear.query
+        .join(RaidClearCredit, RaidClearCredit.clear_id == RaidClear.id)
+        .filter(RaidClear.event_id == event_id,
+                RaidClear.raid == raid,
+                RaidClearCredit.user_id == user_id,
+                RaidClear.completed_at >= now - rules.CLEAR_DEDUPE_WINDOW)
+        .order_by(RaidClear.completed_at.desc())
+        .first()
+    )
+    if not clear:
+        return 0
+    return RaidClearCredit.query.filter_by(clear_id=clear.id, team_id=team_id).count()
 
 
 # ── Drops ─────────────────────────────────────────────────────────────────────
@@ -241,6 +296,9 @@ def _score_drop(event, submission, now) -> list[NotificationResponse]:
         1 for name in rules.party_names(submission.party, submission.rsn)
         if index.get(name, (None, None))[1] == team.id
     )
+    # Dink often sends loot with an empty party list (most CoX members do), so
+    # the recipient's clear is the better record of who was there.
+    teammates = max(teammates, _clear_teammates(event.id, rule.raid, user.id, team.id, now))
 
     window = raids_service.current_window(event.id, now)
     bounty_window_id = None
