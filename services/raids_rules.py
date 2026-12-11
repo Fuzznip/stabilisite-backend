@@ -86,6 +86,9 @@ BOUNTY_WINDOW = timedelta(hours=6)
 # Everyone in a party gets their own KILL_COUNT notification within seconds of
 # each other; no raid can be cleared twice by overlapping parties this fast.
 CLEAR_DEDUPE_WINDOW = timedelta(minutes=10)
+# Dink fires every party member's KC the moment the raid ends. When several
+# teammates report with no party list, KCs this close together are one raid.
+PARTYLESS_GROUP_WINDOW = timedelta(seconds=15)
 
 # A pet can arrive both as a LOOT item and through Dink's PET notifier.
 DROP_DEDUPE_WINDOW = timedelta(minutes=2)

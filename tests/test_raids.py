@@ -196,7 +196,7 @@ def test_partyless_kcs_before_the_full_party_fold_into_one_clear(world):
     event, teams, _ = world
     kc("Alpha One", "Chambers of Xeric", [])
     kc("Alpha Two", "Chambers of Xeric", [])
-    assert RaidClear.query.filter_by(event_id=event.id).count() == 2
+    assert RaidClear.query.filter_by(event_id=event.id).count() == 1   # same team, seconds apart
     kc("Alpha Three", "Chambers of Xeric", ["Alpha One", "Alpha Two", "Alpha Three"])
     kc("Alpha One", "Chambers of Xeric", [])   # a late party-less KC joins too
 
@@ -206,6 +206,21 @@ def test_partyless_kcs_before_the_full_party_fold_into_one_clear(world):
     row = team_row(event, teams["Team A"])['raids']['cox']
     assert row['clears'] == 3                 # one clear, credited to 3 players
     assert row['bonus_points'] == 3 * 3
+
+
+def test_partyless_teammates_seconds_apart_are_one_clear(world):
+    event, teams, _ = world
+    feature(event, 'cox')
+    kc("Alpha One", "Chambers of Xeric", [])
+    kc("Alpha Two", "Chambers of Xeric", [])
+    kc("Alpha Three", "Chambers of Xeric", [])
+    kc("Bravo One", "Chambers of Xeric", [])   # other team: its own clear
+    assert RaidClear.query.filter_by(event_id=event.id).count() == 2
+    cox = team_row(event, teams["Team A"])['raids']['cox']
+    assert cox['clears'] == 3
+    assert cox['bonus_points'] == 9
+    loot("Alpha Two", "Dragon claws", [], source="Chambers of Xeric")
+    assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
 
 
 def test_separate_parties_make_separate_clears(world):

@@ -140,6 +140,18 @@ def _score_clear(event, submission, now) -> list[NotificationResponse]:
     # Dink sends no party list land first as one-person clears; the submission
     # that carries the full list must absorb all of them, not just the first.
     overlapping = [c for c in recent if set(c.party) & set(party)]
+    index = raids_service.roster_index(event.id)
+    if len(party) == 1:
+        # No party list (common in CoX). If a teammate's clear of this same mode
+        # landed seconds ago, it's the same raid: join it.
+        team_id = index.get(party[0], (None, None))[1]
+        cutoff = now - rules.PARTYLESS_GROUP_WINDOW
+        if team_id:
+            overlapping += [
+                c for c in recent
+                if c not in overlapping and c.completed_at >= cutoff
+                and any(index.get(n, (None, None))[1] == team_id for n in c.party)
+            ]
     clear = _merge_clears(overlapping) if overlapping else None
 
     if clear:
@@ -155,7 +167,6 @@ def _score_clear(event, submission, now) -> list[NotificationResponse]:
     if action:
         db.session.add(RaidClearSubmission(clear_id=clear.id, action_id=action.id))
 
-    index = raids_service.roster_index(event.id)
     credited = {c.user_id for c in RaidClearCredit.query.filter_by(clear_id=clear.id).all()}
     added = 0
     for name in clear.party:
