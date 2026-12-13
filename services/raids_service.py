@@ -72,23 +72,26 @@ def current_window(event_id, at):
 def roster_index(event_id) -> dict[str, tuple]:
     """normalised name → (user_id, team_id) for every player in the event.
 
-    Alt names are included, so a party list that shows someone's alt still
-    credits them. Rosters are locked before the event, so this is the whole
+    Alt and previous names are included, so a party list that shows someone's
+    alt or old name still credits them. Rosters are locked before the event, so this is the whole
     universe of creditable players.
     """
     rows = (
-        db.session.query(Users.id, Users.runescape_name, Users.alt_names, TeamMember.team_id)
+        db.session.query(Users.id, Users.runescape_name, Users.alt_names, Users.previous_names, TeamMember.team_id)
         .join(TeamMember, TeamMember.user_id == Users.id)
         .join(Team, Team.id == TeamMember.team_id)
         .filter(Team.event_id == event_id)
         .all()
     )
     index: dict[str, tuple] = {}
-    for user_id, rsn, alts, team_id in rows:
-        for name in [rsn, *(alts or [])]:
-            key = rules.normalize_rsn(name)
-            if key:
-                index.setdefault(key, (user_id, team_id))
+    # Previous names in a second pass, so anyone's current name or alt always
+    # wins a clash with someone else's old name.
+    for names in (lambda r: [r[1], *(r[2] or [])], lambda r: r[3] or []):
+        for row in rows:
+            for name in names(row):
+                key = rules.normalize_rsn(name)
+                if key:
+                    index.setdefault(key, (row[0], row[4]))
     return index
 
 
