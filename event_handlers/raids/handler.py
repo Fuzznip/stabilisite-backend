@@ -141,6 +141,8 @@ def _score_clear(event, submission, now) -> list[NotificationResponse]:
     # that carries the full list must absorb all of them, not just the first.
     overlapping = [c for c in recent if set(c.party) & set(party)]
     index = raids_service.roster_index(event.id)
+    if user:
+        _learn_alt(index, user, submission.rsn)
     if len(party) == 1:
         # No party list (common in CoX). If a teammate's clear of this same mode
         # landed seconds ago, it's the same raid: join it.
@@ -207,6 +209,27 @@ def _merge_clears(clears: list[RaidClear]) -> RaidClear:
         db.session.delete(other)
     db.session.flush()
     return keep
+
+
+def _learn_alt(index: dict, user, rsn: str | None) -> None:
+    """Remember the name a rostered player is submitting from.
+
+    Dink identifies the player by Discord id as well as by name, so a player on
+    an alt still resolves to their account. Party lists only carry names,
+    though, so an alt nobody saved would never be credited. When the submitter
+    is rostered and this name is unknown, save it as their alt and add it to
+    this call's index.
+    """
+    key = rules.normalize_rsn(rsn)
+    if not key or key in index:
+        return
+    team_id = next((t for uid, t in index.values() if uid == user.id), None)
+    if team_id is None:
+        return
+    index[key] = (user.id, team_id)
+    if rsn not in (user.alt_names or []):
+        user.alt_names = [*(user.alt_names or []), rsn]
+        logging.info(f"[RAIDS] learned alt {rsn!r} for {user.runescape_name!r}")
 
 
 def _award_late_bounties(event, clear, now) -> None:
@@ -303,6 +326,7 @@ def _score_drop(event, submission, now) -> list[NotificationResponse]:
         return []
 
     index = raids_service.roster_index(event.id)
+    _learn_alt(index, user, submission.rsn)
     teammates = sum(
         1 for name in rules.party_names(submission.party, submission.rsn)
         if index.get(name, (None, None))[1] == team.id

@@ -223,6 +223,42 @@ def test_partyless_teammates_seconds_apart_are_one_clear(world):
     assert team_row(event, teams["Team A"])['raids']['cox']['bounty_points'] == 100
 
 
+def test_unknown_alt_is_learned_from_discord_id(world):
+    """A rostered player on an unsaved alt resolves by Discord id; the alt is
+    saved and credited, and teammates' party lists naming it count too."""
+    event, teams, users = world
+    me = users["Alpha One"]
+    raids_handler(EventSubmission(
+        rsn="Alpha Alt", id=me.discord_id, trigger="Theatre of Blood", source="Theatre of Blood",
+        quantity=1, totalValue=0, img_path=None, type="KC", request_id=str(uuid.uuid4()),
+        party=["Alpha Alt", "Alpha Two", "Alpha Three"],
+    ))
+    db.session.refresh(me)
+    assert "Alpha Alt" in me.alt_names
+    tob = team_row(event, teams["Team A"])['raids']['tob']
+    assert tob['clears'] == 3
+    kc("Alpha Four", "Theatre of Blood: Hard Mode", ["Alpha Alt", "Alpha Four"])
+    assert team_row(event, teams["Team A"])['raids']['tob']['clears'] == 5
+
+
+def test_previous_names_credit_but_never_beat_a_current_name(ctx):
+    event = Event(name="prev", type='raids', start_date=NOW - timedelta(hours=1), end_date=NOW + timedelta(days=1))
+    db.session.add(event)
+    db.session.commit()
+    raids_service.build_rules(event.id)
+    old = make_user("Renamed Now")
+    old.previous_names = ["Shared Name", "Old Name"]
+    other = make_user("Shared Name")
+    team = Team(event_id=event.id, name="T", points=0)
+    db.session.add(team)
+    db.session.flush()
+    db.session.add_all([TeamMember(team_id=team.id, user_id=old.id), TeamMember(team_id=team.id, user_id=other.id)])
+    db.session.commit()
+    index = raids_service.roster_index(event.id)
+    assert index["old name"][0] == old.id
+    assert index["shared name"][0] == other.id
+
+
 def test_separate_parties_make_separate_clears(world):
     event, _, _ = world
     kc("Alpha One", "Chambers of Xeric", ["Alpha One", "Alpha Two"])
