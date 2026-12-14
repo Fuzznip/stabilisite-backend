@@ -16,11 +16,9 @@ import uuid
 import psycopg2
 import psycopg2.extras
 
-conn = psycopg2.connect(
-    host='metro.proxy.rlwy.net', port=18969,
-    user='postgres', password='LKQvXMhlGSXmKAXbJrpLbzzVkSnuhdOi',
-    database='railway',
-)
+from _db import database_dsn
+
+conn = psycopg2.connect(database_dsn())
 conn.autocommit = False
 cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
