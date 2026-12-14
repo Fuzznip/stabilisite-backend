@@ -164,7 +164,7 @@ for table in trial_board_metadata.sorted_tables:
 from endpoints import users, announcements, splits, applications, diary, ranks, raid_tier, discord_management, collection_log
 from endpoints import trial_board
 from endpoints.events import item_whitelist, submit, sp3_moderation, sp3_game, events, items, bingo
-from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, calendar_entries
+from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, raids, calendar_entries
 
 # Initialize event handlers
 from event_handlers import event_handler_init

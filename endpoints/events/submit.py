@@ -13,6 +13,7 @@ import json
 #     "quantity": quantity,
 #     "totalValue": totalValue,
 #     "type": type,
+#     "party": [rsn, ...],  # optional; Dink only fills it for raids
 # }
 
 #reponse:
@@ -43,7 +44,8 @@ def submit_event():
         img_path=data.get("img_path"),
         type=data.get("type"),
         request_id=data.get("request_id"),
-        item_id=data.get("item_id")
+        item_id=data.get("item_id"),
+        party=data.get("party")
     )
 
     # Pass the submission data to the centralized event handler system

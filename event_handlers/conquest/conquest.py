@@ -58,6 +58,7 @@ def conquest_handler(submission: EventSubmission) -> list[NotificationResponse]:
         value=submission.totalValue,
         date=now,
         request_id=submission.request_id,
+        party=submission.party,
     )
     db.session.add(action)
     db.session.flush()

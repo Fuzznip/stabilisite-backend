@@ -49,6 +49,7 @@ def resolve_action(submission, user, now, challenge_ids, by_parent: bool = False
         value=submission.totalValue,
         date=now,
         request_id=submission.request_id,
+        party=submission.party,
     )
     db.session.add(action)
     db.session.flush()
