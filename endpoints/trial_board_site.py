@@ -26,9 +26,11 @@ from services.trial_board_api import Controller, Settings, build_board
 
 log = logging.getLogger(__name__)
 
-# What a signed-in website user may ask for. Transport and delivery-recovery
-# actions stay with the bot.
-SITE_ACTIONS = {'join', 'leave', 'vouch', 'close', 'pause', 'resume'}
+# What a signed-in website user may ask for. Transport actions stay with the bot.
+SITE_ACTIONS = {'join', 'leave', 'vouch', 'close', 'pause', 'resume', 'recover'}
+# Staff settle a message that did not send: `pending` sends it again,
+# `cancelled` drops it. Recording a receipt needs Discord, so it is not offered.
+SITE_RECOVERIES = {'pending', 'cancelled'}
 
 
 class Viewer:
@@ -131,15 +133,15 @@ def trial_board_overview():
             staff = {
                 'members': members,
                 'closed': [present_trial(t) for t in closed],
-                'issues': [dict(r) for r in c.execute(
-                    sa.select(J.c.id, J.c.trial, J.c.kind, J.c.status)
-                    .where(J.c.status.in_(['uncertain', 'failed'])).order_by(J.c.id)).mappings()],
+                'issues': [dict(issue, applicant=str(issue['applicant'])) for issue in board.issues()],
+                # Why the bot is holding its messages, if it is.
+                'bot_problem': board.problem(),
                 'queued_messages': c.execute(
                     sa.select(sa.func.count()).select_from(J).where(J.c.status == 'pending')).scalar_one(),
             }
     ids = trial_people(queue)
     if staff:
-        ids += staff['members'] + trial_people(closed)
+        ids += staff['members'] + trial_people(closed) + [issue['applicant'] for issue in staff['issues']]
     settings = viewer.settings
     return jsonify(
         paused=board.paused(), is_staff=viewer.is_staff, is_volunteer=viewer.is_volunteer, me=str(viewer.id),
@@ -174,6 +176,8 @@ def trial_board_site_action():
     body = request.get_json(silent=True) or {}
     action, data = body.get('action'), body.get('data') or {}
     if action not in SITE_ACTIONS or not isinstance(data, dict):
+        return jsonify(error='Unknown trial board action.'), 400
+    if action == 'recover' and data.get('status') not in SITE_RECOVERIES:
         return jsonify(error='Unknown trial board action.'), 400
     viewer = Viewer(body.get('user_id'))
     result = viewer.run(action, data)

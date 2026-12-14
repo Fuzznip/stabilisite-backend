@@ -10,8 +10,11 @@ metadata = sa.MetaData(schema='new_stability')
 
 state = sa.Table('trial_board_state', metadata,
     sa.Column('id', sa.Integer, primary_key=True),
-    sa.Column('paused', sa.Boolean, nullable=False, server_default=sa.true()),
-    sa.Column('worker', sa.String(64)), sa.Column('expires', sa.BigInteger))
+    # Staff's emergency stop, set from the website. The board runs unless they press it.
+    sa.Column('paused', sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column('worker', sa.String(64)), sa.Column('expires', sa.BigInteger),
+    # What is stopping the bot from sending, as it last reported; null when all is well.
+    sa.Column('problem', sa.String(300)))
 # Everyone holding the Discord trial board role, as last reported by the bot.
 volunteers = sa.Table('trial_board_volunteers', metadata,
     sa.Column('user_id', sa.BigInteger, primary_key=True),

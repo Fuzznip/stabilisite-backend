@@ -3,19 +3,28 @@
 Paired with `stabilibot` (Discord side) and `stabilisite` (`/trials` pages). The
 backend owns all trial state and rules in PostgreSQL. The bot delivers messages
 and reports what happens in Discord; the site is where board members and staff
-work. Off unless `TRIAL_BOARD_ENABLED=true`; the board starts paused.
+work. Off unless `TRIAL_BOARD_ENABLED=true`. Once on, the board runs; nothing
+needs starting or resuming, including after a bot restart.
+
+Staff run it from the website's Trials page. That is where they record
+outcomes, see a problem the bot has reported, send again or drop a message that
+did not send, and, if they ever need to, pause everything (an emergency stop:
+no actions and no messages until they resume).
 
 ## How a trial runs
 
 1. Staff invite the applicant, then accept the application on the website once
    they have joined (`PUT /applications/<id>/accept`). Accepting starts the
    trial, with a deadline `TRIAL_BOARD_TRIAL_DAYS` (14) later.
-2. Trial board members volunteer for it, on the site or with `/trial join`. Each
-   one is announced in the trialist's private Discord channel ("X will be one of
-   your trial board volunteers") and let into that channel.
+2. Trial Board members pick it up, on the site or with `/trial join`. Each
+   one is announced in the trialist's private Discord channel ("X from the Trial
+   Board will be helping with your trial") and let into that channel.
+
+People see these members called "the Trial Board". In code and data they are
+`volunteers`.
 3. They arrange a time in the channel and play. Nothing is scheduled here.
 4. Board members who took part leave a vouch: a recommendation and a note, for
-   staff and their author only. Vouching without volunteering first is fine; it counts them in.
+   staff and their author only. Vouching without picking the trial up first is fine; it counts them in.
 5. Staff read the vouches and record the outcome. Ranks and roles are untouched.
 
 The trialist only ever needs Discord.
@@ -49,8 +58,9 @@ Deadlines never close or decide anything.
 
 ## Database
 
-Migrations `024` (tables) and `026` (removes scheduling, adds volunteers and
-activity tracking). Tables are
+Migrations `024` (tables), `026` (removes scheduling, adds volunteers and
+activity tracking) and `027` (the board runs by default; the bot's reported
+problem is stored). Tables are
 `new_stability.trial_board_*`: state/worker lease, volunteers (role holders),
 trials, assignments (volunteers per trial), feedback (vouches), jobs (outbox),
 audit and requests (idempotency).
@@ -78,9 +88,14 @@ validation failure, 503 disabled/unavailable. A trial is named by `number` or by
 - Anyone with access (staff, board, the trialist): `get`. Vouch notes are never
   in it.
 - Staff: `create` (`applicant`, `channel`, `request_id`), `close` (`outcome`),
-  `pause`, `resume`, `health`, `job`, `recover`.
+  `pause`, `resume`, `health`, `job`, `recover` (`delivery`, `status`:
+  `pending` to send again, `cancelled` to drop it, or `sent` with the `message`
+  and `channel` it landed in). The bot has no commands for pause, resume, health
+  or recover; staff use the website.
 - Transport only (`actor: null`): `bootstrap`, `channels`, `role`, `roles`,
-  `activity` (`channel`), `dispatch`, `ack`, `suspend`.
+  `activity` (`channel`), `dispatch`, `ack`, `problem` (`message`, or null to
+  clear). `suspend` is still accepted from older bots and now only records a
+  problem; it no longer pauses the board.
 
 ## Site API
 
@@ -91,10 +106,13 @@ same rules as the bot. Discord IDs are returned as strings.
 - `GET /trial-board/site/me?user_id=`: whether this member is staff or on the
   board, plus their own open trial. The site uses it to decide who sees the
   Trials tab and to show a trialist their trial on their own profile page.
-- `GET /trial-board/site/overview?user_id=`
+- `GET /trial-board/site/overview?user_id=`. For staff, `staff.issues` lists
+  messages that did not send (with the trialist) and `staff.bot_problem` is what
+  the bot says is stopping it, or null.
 - `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff; a board member also gets their own)
 - `POST /trial-board/site/actions` `{user_id, action, data}` with `join`, `leave`,
-  `vouch`, `close`, `pause`, `resume`
+  `vouch`, `close`, `pause`, `resume`, and `recover` (`delivery`, `status`:
+  `pending` or `cancelled`)
 
 ## Delivery
 
@@ -103,8 +121,14 @@ bot claims one job at a time under a lease, sends it and acknowledges with the
 message ID. Each job has a fixed destination (queue, staff or trial channel) and
 a receipt for the wrong one is refused. A lost claim becomes `uncertain` and is
 never resent automatically; later messages for that trial wait until staff
-reconcile it with `/board recover`. The bot may acknowledge `cancelled` for a
-reminder that turned out not to be needed.
+settle it on the Trials page: send it again, or drop it if it did arrive or is
+no longer wanted. The bot may acknowledge `cancelled` for a reminder that turned
+out not to be needed.
+
+While the queue or staff channel is misconfigured (visible to the wrong people,
+bot lacks permissions, IDs disagree with the backend) the bot sends nothing and
+reports why with `problem`. Staff see it on the Trials page. It clears and
+sending picks up again by itself once the cause is fixed.
 
 All writes lock the single state row, which serializes duplicate-trial, join and
 idempotency checks across workers.
