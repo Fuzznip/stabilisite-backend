@@ -70,6 +70,8 @@ class ClanApplications(db.Model, Serializer):
     verdict_reason = db.Column(db.Text)
     verdict_timestamp = db.Column(db.DateTime, default=datetime.datetime.now(datetime.timezone.utc))
     timestamp = db.Column(db.DateTime, nullable=False, default=datetime.datetime.now(datetime.timezone.utc))
+    # The applicant's private Discord channel, when the bot reported one.
+    discord_channel_id = db.Column(db.String(32))
 
     def serialize(self):
         return Serializer.serialize(self)

@@ -9,6 +9,7 @@ from models.models import DiaryApplications, DiaryTasks, ClanPointsLog, DiaryCom
 from helper.clan_points_helper import increment_clan_points, PointTag
 import json, datetime
 import logging
+from services.trial_board_intake import start_trial_for_application
 
 
 def _notify_application_result(application_type, application_id, result, user_id, reason=None):
@@ -103,7 +104,11 @@ def create_application():
     add_discord_role(user, "Applied")
     remove_discord_roles(user, ["Guest", "Applicant"])
     set_discord_nickname(user.discord_id, data.runescape_name)
-    create_discord_text_channel(channel_name=f"{data.runescape_name}-application", category="Applications", role_name_list=["Staff"], user_id_list=[data.user_id])
+    channel_id = create_discord_text_channel(channel_name=f"{data.runescape_name}-application", category="Applications", role_name_list=["Staff"], user_id_list=[data.user_id])
+    if channel_id:
+        # Kept so the trial that starts on acceptance can message this channel.
+        data.discord_channel_id = str(channel_id)
+        db.session.commit()
     return json.dumps(data.serialize(), cls=ModelEncoder)
 
 @app.route("/applications/<id>", methods=['GET'])
@@ -154,6 +159,7 @@ def accept_application(id):
     user.join_date = datetime.datetime.now(datetime.timezone.utc)
 
     db.session.commit()
+    start_trial_for_application(db.engine, application)
     return "Application accepted", 200
 
 @app.route("/applications/<id>/reject", methods=['PUT'])

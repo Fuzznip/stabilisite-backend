@@ -74,6 +74,48 @@ class TrialBoard:
             c.execute(V.update().where(V.c.user_id == user).values(approved=False, active=False))
             self.audit(c, actor, 'disable_volunteer')
 
+    def set_capacity(self, user, board, capacity, actor):
+        """Staff tuning for someone who already holds the volunteer role."""
+        if board not in ('normal', 'efficient') or type(capacity) is not int or not 1 <= capacity <= 5:
+            raise RuleError('Choose normal/efficient and a capacity of 1–5.')
+        with self.tx() as c:
+            v = self.one(c, V, V.c.user_id == user, False)
+            if not v or not v['approved']:
+                raise RuleError('Give them the trial board role in Discord first.')
+            c.execute(V.update().where(V.c.user_id == user).values(board=board, capacity=capacity))
+            self.audit(c, actor, 'set_capacity')
+
+    def _apply_role(self, c, user, present):
+        v = self.one(c, V, V.c.user_id == user, False)
+        if present and v is None:
+            c.execute(V.insert().values(user_id=user, board='normal', approved=True))
+        elif present and not v['approved']:
+            c.execute(V.update().where(V.c.user_id == user).values(approved=True))
+        elif not present and v and v['approved']:
+            c.execute(V.update().where(V.c.user_id == user).values(approved=False, active=False))
+        else:
+            return False
+        self.audit(c, None, 'role_granted' if present else 'role_removed')
+        return True
+
+    def sync_role(self, user, present):
+        """The Discord volunteer role is the source of truth for board membership.
+
+        Gaining it approves the member (they still opt in with availability);
+        losing it stops new assignments. Existing bookings are left for staff.
+        """
+        with self.tx() as c:
+            return self._apply_role(c, user, present)
+
+    def sync_roles(self, users):
+        """Replace board membership with the full set of current role holders."""
+        holders = set(users)
+        with self.tx() as c:
+            known = {r.user_id for r in c.execute(sa.select(V.c.user_id).where(V.c.approved))}
+            changed = [self._apply_role(c, user, True) for user in sorted(holders)]
+            changed += [self._apply_role(c, user, False) for user in sorted(known - holders)]
+            return sum(changed)
+
     def availability(self, user, windows, zone, active):
         with self.tx() as c:
             v = self.one(c, V, V.c.user_id == user)
@@ -105,7 +147,7 @@ class TrialBoard:
         self.enqueue(c, t, 'card')
         return t
 
-    def create(self, applicant, channel, board, duration, days, actor, external_key=None):
+    def create(self, applicant, channel, board, duration, days, actor, external_key=None, allow_paused=False):
         if board not in ('normal', 'efficient') or type(duration) is not int or not 30 <= duration <= 240 or not 1 <= days <= 30:
             raise RuleError('Use normal/efficient, 30–240 minutes, and a 1–30 day trial window.')
         with self.tx() as c:
@@ -117,7 +159,8 @@ class TrialBoard:
                     if (previous['applicant'], previous['channel'], previous['board'], previous['duration']) != (applicant, channel, board, duration):
                         raise RuleError('This request ID was already used with different details.')
                     return dict(self.row(c, previous['trial']), replayed=True)
-            self.require_running(c)
+            if not allow_paused:
+                self.require_running(c)
             existing = c.execute(sa.select(T.c.id).where(T.c.applicant == applicant, T.c.status.not_in(['closed', 'cancelled']))).first()
             if existing:
                 raise RuleError('This applicant already has an open trial. Use /trial status.')

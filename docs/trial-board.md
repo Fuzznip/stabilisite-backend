@@ -47,7 +47,7 @@ Response: `{"result": ...}`; 401 invalid dedicated credential, 403 wrong guild,
 and logs do not include SQL failures, credentials or feedback payloads. Mutations
 are not blindly retried after network errors.
 
-Staff actions: `approve` (`user`, `board`, `capacity`), `disable` (`user`), `create`
+Staff actions: `capacity` (`user`, `board`, `capacity`; role holders only), `create`
 (`applicant`, `channel`, `board`, `minutes`, stable `request_id`), `close` (`number`,
 `outcome`), `pause`, `resume`, `health`, `job` (`delivery`) and `recover` (`delivery`,
 `status`, verified `message`/`channel` for `sent`, or explicit `pending` retry).
@@ -65,7 +65,9 @@ and durable view registrations; `dispatch` (`worker`) acquires/renews the lease,
 advances scheduling and claims one job, returning its trial plus private feedback
 only for a feedback delivery; `ack` (`worker`, `delivery`, `claim_token`, `status`,
 `message`, `channel`) records its receipt; `suspend` pauses after Discord permission
-validation fails. Other clients must not call these operations.
+validation fails; `role` (`user`, `present`) reports one member gaining or losing the
+volunteer role and `roles` (`users`) replaces the whole set of role holders. Other
+clients must not call these operations.
 
 ## Transaction and failure behavior
 
@@ -81,11 +83,24 @@ Later jobs for that trial remain held until staff inspect Discord and reconcile.
 Claim tokens reject stale acknowledgements; identical receipt retries are safe.
 Backend processing does not change clan membership/rank roles or admission policy.
 
-The existing application accept endpoint remains unchanged. A manually started
-trial works end to end through Discord. For a future website acceptance hook, call
-`services.trial_board.TrialBoard.create` only after staff acceptance and an explicit
-private Discord application-channel association, using a stable application request
-ID. Do not infer channel IDs or turn an admission/rank API call into a trial silently.
+## Who is on the board
+
+The Discord volunteer role is the source of truth. Stabilibot reports role changes
+(`role`) and sends the full list of holders on startup (`roles`). Gaining the role
+approves the member; they still opt in by setting availability. Losing it stops new
+assignments and opts them out; existing bookings stay for staff to reassign. There
+is no separate approval step.
+
+## Trials start on acceptance
+
+`PUT /applications/<id>/accept` starts the trial once the acceptance has committed
+(`services/trial_board_intake.py`). The deadline is `TRIAL_BOARD_TRIAL_DAYS` from
+that moment. The trial uses the private channel recorded on the application when
+it was submitted (`applications.discord_channel_id`, migration `025`); applications
+without one get a trial with no channel and the applicant is messaged directly.
+The trial is created even while the board is paused; its messages wait for resume.
+A failure to start a trial is logged and never fails the acceptance. Members
+accepted before this was enabled have no trial; staff can use `/trial start`.
 
 ## Tests
 

@@ -81,13 +81,13 @@ class Controller:
         def volunteer():
             v = self.s.volunteer(user)
             if not v or not v['approved'] or not set(actor['role_ids']) & set(self.cfg.volunteer_role_ids):
-                raise RuleError('You need staff approval and the volunteer Discord role first.')
+                raise RuleError('You need the trial board role in Discord first.')
             return v
 
         def number():
             return ident(data.get('number'), 'Trial ID')
 
-        internal = {'bootstrap', 'dispatch', 'ack', 'suspend'}
+        internal = {'bootstrap', 'dispatch', 'ack', 'suspend', 'role', 'roles'}
         if action in internal:
             if actor is not None:
                 raise RuleError('This operation is for the Discord transport only.')
@@ -96,6 +96,15 @@ class Controller:
             if action == 'suspend':
                 self.s.pause(True, 0)
                 return None
+            if action == 'role':
+                if type(data.get('present')) is not bool:
+                    raise RuleError('Say whether the member holds the volunteer role.')
+                return {'changed': self.s.sync_role(ident(data.get('user')), data['present'])}
+            if action == 'roles':
+                users = data.get('users')
+                if not isinstance(users, list) or len(users) > 5000:
+                    raise RuleError('Supply the current volunteer role holders.')
+                return {'changed': self.s.sync_roles([ident(u) for u in users])}
             worker = data.get('worker', '')
             if not isinstance(worker, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,64}', worker):
                 raise RuleError('Invalid worker identity.')
@@ -131,16 +140,14 @@ class Controller:
             raise RuleError('A Discord actor is required.')
         if action == 'volunteer':
             return self.s.volunteer(user)
-        if action in {'pause', 'resume', 'health', 'approve', 'disable', 'create', 'close', 'job', 'recover'}:
+        if action in {'pause', 'resume', 'health', 'capacity', 'create', 'close', 'job', 'recover'}:
             require_staff()
             if action in ('pause', 'resume'):
                 self.s.pause(action == 'pause', user)
             elif action == 'health':
                 return {'paused': self.s.paused(), 'issues': self.s.issues()}
-            elif action == 'approve':
-                self.s.approve(ident(data.get('user')), data.get('board', 'normal'), data.get('capacity', 2), user)
-            elif action == 'disable':
-                self.s.disable(ident(data.get('user')), user)
+            elif action == 'capacity':
+                self.s.set_capacity(ident(data.get('user')), data.get('board', 'normal'), data.get('capacity', 2), user)
             elif action == 'create':
                 channel, applicant = ident(data.get('channel')), ident(data.get('applicant'))
                 if channel in (self.cfg.queue_channel_id, self.cfg.staff_channel_id):

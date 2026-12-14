@@ -88,7 +88,7 @@ class TrialBoardTests(unittest.TestCase):
 
     def test_end_to_end_via_http_no_automatic_membership_changes(self):
         self.result('resume', self.staff)
-        self.result('approve', self.staff, user=10)
+        self.result('role', user=10, present=True)
         self.result('availability', self.voucher, windows=self.raw, zone='UTC')
         t = self.result('create', self.staff, applicant=1, channel=151, request_id='app:123')
         self.result('applicant_availability', self.user, number=t['id'], windows=self.raw, zone='UTC', revision=t['revision'])
@@ -126,6 +126,59 @@ class TrialBoardTests(unittest.TestCase):
         self.assertFalse(self.s.volunteer(10)['active'])
         self.assertEqual(self.call('availability', {'id': 10, 'role_ids': []}, windows=self.raw, zone='UTC').status_code, 409)
         self.assertEqual(self.call('availability', {'id': 11, 'role_ids': [400]}, windows=self.raw, zone='UTC').status_code, 409)
+
+    def test_discord_role_drives_board_membership(self):
+        self.assertTrue(self.result('role', user=10, present=True)['changed'])
+        self.assertFalse(self.result('role', user=10, present=True)['changed'])
+        v = self.s.volunteer(10)
+        self.assertTrue(v['approved'])
+        self.assertFalse(v['active'])  # the role never opts anyone in
+        self.s.availability(10, self.windows, 'UTC', True)
+        self.result('role', user=10, present=False)
+        v = self.s.volunteer(10)
+        self.assertFalse(v['approved'] or v['active'])
+        # Regaining the role keeps saved availability but requires opting in again.
+        self.result('role', user=10, present=True)
+        v = self.s.volunteer(10)
+        self.assertTrue(v['approved'])
+        self.assertFalse(v['active'])
+        self.assertEqual(json.loads(v['windows']), self.windows)
+
+    def test_full_role_sync_adds_and_removes_members(self):
+        for user in (10, 11):
+            self.s.sync_role(user, True)
+        self.assertEqual(self.result('roles', users=[11, 12])['changed'], 2)
+        self.assertFalse(self.s.volunteer(10)['approved'])
+        self.assertTrue(self.s.volunteer(11)['approved'])
+        self.assertTrue(self.s.volunteer(12)['approved'])
+        self.assertEqual(self.result('roles', users=[11, 12])['changed'], 0)
+
+    def test_role_signals_are_transport_only_and_validated(self):
+        self.assertEqual(self.call('role', self.staff, user=10, present=True).status_code, 409)
+        self.assertEqual(self.call('roles', self.staff, users=[10]).status_code, 409)
+        self.assertEqual(self.call('role', user=10, present='yes').status_code, 409)
+        self.assertEqual(self.call('roles', users='10').status_code, 409)
+        self.assertEqual(self.call('roles', users=[True]).status_code, 409)
+        self.assertIsNone(self.s.volunteer(10))
+
+    def test_staff_capacity_needs_the_role_and_old_approval_actions_are_gone(self):
+        self.assertEqual(self.call('capacity', self.staff, user=10, capacity=3).status_code, 409)
+        self.s.sync_role(10, True)
+        self.assertEqual(self.call('capacity', self.voucher, user=10, capacity=3).status_code, 409)
+        self.result('capacity', self.staff, user=10, capacity=3, board='efficient')
+        v = self.s.volunteer(10)
+        self.assertEqual((v['capacity'], v['board']), (3, 'efficient'))
+        for action in ('approve', 'disable'):
+            self.assertEqual(self.call(action, self.staff, user=11).status_code, 409)
+        self.assertIsNone(self.s.volunteer(11))
+
+    def test_intake_trial_can_start_paused_without_a_channel(self):
+        with self.assertRaises(RuleError):
+            self.s.create(1, 151, 'normal', 60, 14, 99)
+        t = self.s.create(1, None, 'normal', 60, 14, None, external_key='application:a:1', allow_paused=True)
+        self.assertIsNone(t['channel'])
+        self.assertEqual(t['deadline'], self.now + 14 * 86400)
+        self.assertTrue(self.s.create(1, None, 'normal', 60, 14, None, external_key='application:a:1', allow_paused=True)['replayed'])
 
     def test_nonparticipants_cannot_confirm_reschedule_or_read_trials(self):
         self.ready()
