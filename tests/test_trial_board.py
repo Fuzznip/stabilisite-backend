@@ -180,6 +180,42 @@ class TrialBoardTests(unittest.TestCase):
         self.assertEqual(t['deadline'], self.now + 14 * 86400)
         self.assertTrue(self.s.create(1, None, 'normal', 60, 14, None, external_key='application:a:1', allow_paused=True)['replayed'])
 
+    def test_spontaneous_session_is_logged_without_scheduling(self):
+        self.ready()
+        t = self.s.create(1, 151, 'normal', 60, 14, 99)   # trialist never set availability
+        done = self.result('log', self.voucher, applicant=1, recommendation='recommend', notes='Did a quick raid together.')
+        self.assertEqual((done['id'], done['status'], done['owner'], done['start']), (t['id'], 'review', 10, self.now))
+        # A second board member who was there can add their own notes.
+        other = {'id': 11, 'role_ids': [400]}
+        self.result('log', other, number=t['id'], recommendation='more_time', notes='Quiet but followed calls.')
+        self.assertEqual(self.s.get(t['id'])['owner'], 10)
+        self.assertEqual(self.call('log', other, number=t['id'], recommendation='recommend', notes='Again, twice.').status_code, 409)
+        with self.engine.connect() as c:
+            kinds = [r.kind for r in c.execute(sa.select(J.c.kind).where(J.c.kind == 'feedback'))]
+        self.assertEqual(len(kinds), 2)
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+
+    def test_logging_a_session_is_for_board_members_with_an_open_trial(self):
+        self.ready()
+        t = self.s.create(1, 151, 'normal', 60, 14, 99)
+        note = dict(recommendation='recommend', notes='Went well overall.')
+        self.assertEqual(self.call('log', self.user, number=t['id'], **note).status_code, 409)      # the trialist
+        self.assertEqual(self.call('log', {'id': 50, 'role_ids': []}, number=t['id'], **note).status_code, 409)
+        self.assertEqual(self.call('log', self.voucher, applicant=2, **note).status_code, 409)      # no open trial
+        self.assertEqual(self.call('log', self.voucher, number=t['id'], recommendation='great', notes='x').status_code, 409)
+        self.s.close(t['id'], 99, 'withdrawn')
+        self.assertEqual(self.call('log', self.voucher, number=t['id'], **note).status_code, 409)
+
+    def test_logging_releases_another_members_booking(self):
+        self.ready()
+        t = self.booked()   # booked with member 10 for a later time
+        self.s.log_session(t['id'], 11, 'recommend', 'Ran it early with them instead.')
+        after = self.s.get(t['id'])
+        self.assertEqual((after['status'], after['owner'], after['start']), ('review', 11, self.now))
+        with self.engine.connect() as c:
+            released = [json.loads(r.data) for r in c.execute(sa.select(J.c.data).where(J.c.kind == 'owner', J.c.revision == after['revision']))]
+        self.assertIn({'event': 'rescheduled', 'user': 10}, released)
+
     def test_nonparticipants_cannot_confirm_reschedule_or_read_trials(self):
         self.ready()
         t = self.trial()

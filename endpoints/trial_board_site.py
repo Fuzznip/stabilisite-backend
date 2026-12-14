@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 # actions stay with the bot.
 SITE_ACTIONS = {
     'availability', 'away', 'applicant_availability', 'propose', 'confirm', 'reopen',
-    'feedback', 'close', 'pause', 'resume', 'capacity',
+    'feedback', 'log', 'close', 'pause', 'resume', 'capacity',
 }
 OPEN = sa.not_(T.c.status.in_(['closed', 'cancelled']))
 

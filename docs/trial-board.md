@@ -56,7 +56,9 @@ Participant actions: `get` (`number`); `list` (staff/approved volunteers);
 `volunteer` (self status); `availability` (volunteer raw `windows` and `zone`);
 `away`; `applicant_availability` (`number`, raw `windows`, `zone`, card `revision`);
 `slots` (`number`); `propose` (`number`, `start`, `revision`); `confirm` (`number`,
-`revision`); `feedback` (`number`, `recommendation`, `notes`); `reopen` (`number`,
+`revision`); `feedback` (`number`, `recommendation`, `notes`); `log` (`number` or
+`applicant`, `recommendation`, `notes`: any board member records a session that
+already happened, skipping scheduling, and the trial goes straight to staff review); `reopen` (`number`,
 `revision`, staff may omit revision). The backend independently checks roles,
 volunteer approval, participants, stale revisions, time, capacity and overlaps.
 

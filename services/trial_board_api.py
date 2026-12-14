@@ -193,6 +193,12 @@ class Controller:
             else:
                 self.s.availability(user, *windows(), True)
             return None
+        if action == 'log':
+            # The quick path: a board member records a session that just happened.
+            volunteer()
+            trial = number() if data.get('number') is not None else self.s.open_trial_for(ident(data.get('applicant')))
+            self.s.log_session(trial, user, data.get('recommendation'), data.get('notes'))
+            return self.s.get(trial)
         t = self.s.get(number())
         if action == 'get':
             if not staff and user not in (t['applicant'], t['owner']):

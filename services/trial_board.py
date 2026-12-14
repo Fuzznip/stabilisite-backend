@@ -283,6 +283,50 @@ class TrialBoard:
             self.enqueue(c, t, 'feedback', {'feedback': ident})
             self.audit(c, user, 'feedback', trial)
 
+    def open_trial_for(self, applicant):
+        with self.engine.connect() as c:
+            found = c.execute(sa.select(T.c.id).where(
+                T.c.applicant == applicant, T.c.status.not_in(['closed', 'cancelled']))).scalar()
+        if found is None:
+            raise RuleError('They have no open trial. Ask staff to start one.')
+        return found
+
+    def log_session(self, trial, user, recommendation, notes):
+        """Record a session that already happened, skipping scheduling entirely.
+
+        Trials are often spontaneous: someone asks in Discord and board members
+        just go. Any board member who took part can log it with their feedback,
+        and the trial moves straight to staff review. Several members may each
+        log the same trial.
+        """
+        if recommendation not in ('recommend', 'more_time', 'concern') or not isinstance(notes, str) or not 5 <= len(notes.strip()) <= 1800:
+            raise RuleError('Choose recommend/more_time/concern and write 5–1800 characters.')
+        with self.tx() as c:
+            self.require_running(c)
+            t = self.row(c, trial)
+            v = self.one(c, V, V.c.user_id == user, False)
+            if t['status'] in ('closed', 'cancelled'):
+                raise RuleError('This trial is already closed.')
+            if user == t['applicant'] or not v or not v['approved']:
+                raise RuleError('Only trial board members can log a session.')
+            if c.execute(sa.select(F.c.id).where(F.c.trial == trial, F.c.author == user)).first():
+                raise RuleError('Feedback already submitted. Ask staff if a correction is needed.')
+            now, previous = self.now(), t['owner']
+            if t['status'] != 'review':
+                values = dict(status='review', owner=user, proposal_expires=None)
+                own_session = t['status'] == 'booked' and previous == user and t['start'] and t['start'] <= now
+                if not own_session:
+                    values.update(start=now, end=now)
+                c.execute(T.update().where(T.c.id == trial).values(**values))
+            ident = c.execute(F.insert().values(trial=trial, author=user, recommendation=recommendation,
+                notes=notes.strip(), created=now).returning(F.c.id)).scalar_one()
+            changed = self.changed(c, trial)
+            self.enqueue(c, changed, 'feedback', {'feedback': ident}, str(ident))
+            if previous and previous != user and t['status'] in ('proposed', 'booked'):
+                # Their scheduled slot is no longer needed.
+                self.enqueue(c, changed, 'owner', {'event': 'rescheduled', 'user': previous})
+            self.audit(c, user, 'log_session', trial)
+
     def close(self, trial, actor, outcome):
         if outcome not in ('accepted', 'declined', 'withdrawn'):
             raise RuleError('Choose accepted, declined or withdrawn.')
