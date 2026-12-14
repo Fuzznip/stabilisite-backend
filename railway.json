@@ -9,7 +9,7 @@
     "numReplicas": 1,
     "startCommand": "waitress-serve --host=0.0.0.0 --port=5000 --threads=16 app:app",
     "preDeployCommand": [
-      "flask db upgrade"
+      "python scripts/bootstrap_db.py && flask db upgrade"
     ],
     "sleepApplication": false,
     "useLegacyStacker": false,
