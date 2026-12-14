@@ -13,6 +13,7 @@ from helper.application_notifications import (
 from helper.clan_requirements import check_clan_requirements, clan_requirements, TOTAL_LEVEL, COMBAT_LEVEL
 import json, datetime
 import logging
+from services.trial_board_intake import start_trial_for_application
 
 
 def _notify_application_result(application_type, application_id, result, user_id, reason=None):
@@ -249,6 +250,7 @@ def accept_application(id):
     user.join_date = datetime.datetime.now(datetime.timezone.utc)
 
     db.session.commit()
+    start_trial_for_application(db.engine, application)
     return "Application accepted", 200
 
 @app.route("/applications/<id>/reject", methods=['PUT'])

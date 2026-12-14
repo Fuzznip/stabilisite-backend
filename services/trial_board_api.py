@@ -1,15 +1,16 @@
 """Authenticated bot-to-backend interface. Never expose the bot key in a browser.
 
 Discord identity/roles are asserted by the trusted bot, not by website clients.
-The backend repeats staff/participant/approval checks on every operation.
+The backend repeats staff/board/participant checks on every operation.
 """
 from dataclasses import dataclass, asdict
 import hmac
+import json
 import logging
 import os
 import re
 from flask import Blueprint, jsonify, request
-from services.trial_board_windows import RuleError, parse_windows
+from services.trial_board import DESTINATIONS, RuleError, TrialBoard
 
 log = logging.getLogger(__name__)
 
@@ -27,31 +28,46 @@ class Settings:
     staff_channel_id: int
     staff_role_ids: list[int]
     volunteer_role_ids: list[int]
-    shared_pool: bool = True
-    offer_limit: int = 3
     trial_days: int = 14
+    # Reminders: channel silent this long; no vouch this long after the start;
+    # this long before the trial ends; no volunteer this long after the start.
+    quiet_days: int = 3
+    vouch_days: int = 7
+    closing_days: int = 5
+    unclaimed_days: int = 2
 
     @classmethod
     def from_env(cls):
         def roles(name):
             return [int(x.strip()) for x in os.environ.get(name, '').split(',') if x.strip()]
+
+        def days(name, default):
+            return int(os.getenv(name, str(default)))
         try:
             result = cls(int(os.getenv('TRIAL_BOARD_GUILD_ID', '0')),
                 int(os.getenv('TRIAL_BOARD_QUEUE_CHANNEL_ID', '0')),
                 int(os.getenv('TRIAL_BOARD_STAFF_CHANNEL_ID', '0')),
                 roles('TRIAL_BOARD_STAFF_ROLE_IDS'), roles('TRIAL_BOARD_VOLUNTEER_ROLE_IDS'),
-                os.getenv('TRIAL_BOARD_SHARED_POOL', 'true').lower() == 'true',
-                int(os.getenv('TRIAL_BOARD_OFFER_LIMIT', '3')), int(os.getenv('TRIAL_BOARD_TRIAL_DAYS', '14')))
+                days('TRIAL_BOARD_TRIAL_DAYS', 14), days('TRIAL_BOARD_QUIET_DAYS', 3),
+                days('TRIAL_BOARD_VOUCH_DAYS', 7), days('TRIAL_BOARD_CLOSING_DAYS', 5),
+                days('TRIAL_BOARD_UNCLAIMED_DAYS', 2))
             for value in [result.guild_id, result.queue_channel_id, result.staff_channel_id, *result.staff_role_ids, *result.volunteer_role_ids]:
                 ident(value)
             if (not result.staff_role_ids or not result.volunteer_role_ids or
                 set(result.staff_role_ids) & set(result.volunteer_role_ids) or
                 result.queue_channel_id == result.staff_channel_id or
-                not 1 <= result.offer_limit <= 5 or not 1 <= result.trial_days <= 30):
+                not 1 <= result.trial_days <= 60 or
+                not all(1 <= value <= 60 for value in (result.quiet_days, result.vouch_days, result.closing_days,
+                                                    result.unclaimed_days))):
                 raise ValueError()
             return result
         except (ValueError, RuleError):
-            raise RuleError('Set valid backend trial channel, role and scheduling configuration.')
+            raise RuleError('Set valid backend trial channel, role and reminder configuration.')
+
+
+def build_board(engine, settings):
+    return TrialBoard(engine, quiet_days=settings.quiet_days, vouch_days=settings.vouch_days,
+                      closing_days=settings.closing_days, unclaimed_days=settings.unclaimed_days)
 
 
 class Controller:
@@ -78,69 +94,82 @@ class Controller:
             if not staff:
                 raise RuleError('This action is for configured staff roles only.')
 
-        def volunteer():
+        def on_board():
             v = self.s.volunteer(user)
-            if not v or not v['approved'] or not set(actor['role_ids']) & set(self.cfg.volunteer_role_ids):
-                raise RuleError('You need staff approval and the volunteer Discord role first.')
-            return v
+            return bool(v and v['approved'] and set(actor['role_ids']) & set(self.cfg.volunteer_role_ids))
 
-        def number():
-            return ident(data.get('number'), 'Trial ID')
+        def require_board():
+            if not on_board():
+                raise RuleError('You need the trial board role in Discord first.')
 
-        internal = {'bootstrap', 'dispatch', 'ack', 'suspend'}
+        def target():
+            """A trial by number, or the open trial of a named member."""
+            if data.get('number') is not None:
+                return ident(data['number'], 'Trial ID')
+            return self.s.open_trial_for(ident(data.get('applicant'), 'Member ID'))
+
+        internal = {'bootstrap', 'dispatch', 'ack', 'suspend', 'role', 'roles', 'activity', 'channels'}
         if action in internal:
             if actor is not None:
                 raise RuleError('This operation is for the Discord transport only.')
             if action == 'bootstrap':
-                return {'config': asdict(self.cfg), 'views': self.s.views(), 'paused': self.s.paused()}
+                return {'config': asdict(self.cfg), 'paused': self.s.paused(), 'channels': self.s.channels()}
+            if action == 'channels':
+                return self.s.channels()
             if action == 'suspend':
                 self.s.pause(True, 0)
                 return None
+            if action == 'role':
+                if type(data.get('present')) is not bool:
+                    raise RuleError('Say whether the member holds the trial board role.')
+                return {'changed': self.s.sync_role(ident(data.get('user')), data['present'])}
+            if action == 'roles':
+                users = data.get('users')
+                if not isinstance(users, list) or len(users) > 5000:
+                    raise RuleError('Supply the current trial board role holders.')
+                return {'changed': self.s.sync_roles([ident(u) for u in users])}
+            if action == 'activity':
+                return {'tracked': self.s.activity(ident(data.get('channel'), 'Channel ID'))}
             worker = data.get('worker', '')
             if not isinstance(worker, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,64}', worker):
                 raise RuleError('Invalid worker identity.')
             if action == 'dispatch':
                 if not self.s.acquire_worker(worker):
                     return None
-                self.s.tick(self.cfg.offer_limit)
+                self.s.tick()
                 job = self.s.next_job(worker)
                 if job is None:
                     return None
-                t = self.s.get(job['trial'])
-                context = {'job': job, 'trial': t}
-                if job['kind'] == 'feedback':
-                    import json
+                context = {'job': job, 'trial': self.s.get(job['trial'])}
+                if job['kind'] == 'vouch':
                     context['feedback'] = self.s.feedback_record(json.loads(job['data'])['feedback'])
                 return context
             job = self.s.job(ident(data.get('delivery'), 'Delivery ID'))
             job['claim_token'] = data.get('claim_token')
             status = data.get('status')
-            if status not in ('sent', 'failed', 'uncertain'):
+            # `cancelled`: the bot found the message was no longer needed.
+            if status not in ('sent', 'failed', 'uncertain', 'cancelled'):
                 raise RuleError('Invalid delivery result.')
             message, channel = data.get('message'), data.get('channel')
             if message is not None:
                 ident(message, 'Message ID')
             if status == 'sent':
                 self.check_destination(job, channel)
-                if message is None and job['kind'] != 'offer':
+                if message is None:
                     raise RuleError('A sent delivery needs its Discord message ID.')
-            self.s.finish_job(job, status, message, channel, None if status == 'sent' else 'Discord transport failure')
+            self.s.finish_job(job, status, message, channel, 'Discord transport failure' if status in ('failed', 'uncertain') else None)
             return None
 
         if user is None:
             raise RuleError('A Discord actor is required.')
         if action == 'volunteer':
             return self.s.volunteer(user)
-        if action in {'pause', 'resume', 'health', 'approve', 'disable', 'create', 'close', 'job', 'recover'}:
+        if action in {'pause', 'resume', 'health', 'create', 'close', 'job', 'recover'}:
             require_staff()
             if action in ('pause', 'resume'):
                 self.s.pause(action == 'pause', user)
             elif action == 'health':
                 return {'paused': self.s.paused(), 'issues': self.s.issues()}
-            elif action == 'approve':
-                self.s.approve(ident(data.get('user')), data.get('board', 'normal'), data.get('capacity', 2), user)
-            elif action == 'disable':
-                self.s.disable(ident(data.get('user')), user)
             elif action == 'create':
                 channel, applicant = ident(data.get('channel')), ident(data.get('applicant'))
                 if channel in (self.cfg.queue_channel_id, self.cfg.staff_channel_id):
@@ -148,9 +177,9 @@ class Controller:
                 key = data.get('request_id')
                 if not isinstance(key, str):
                     raise RuleError('A stable request ID is required.')
-                return self.s.create(applicant, channel, data.get('board', 'normal'), data.get('minutes', 60), self.cfg.trial_days, user, external_key=key)
+                return self.s.create(applicant, channel, self.cfg.trial_days, user, external_key=key)
             elif action == 'close':
-                self.s.close(number(), user, data.get('outcome'))
+                return self.s.close(target(), user, data.get('outcome'))
             elif action == 'job':
                 return self.s.job(ident(data.get('delivery')))
             elif action == 'recover':
@@ -165,52 +194,27 @@ class Controller:
             return None
         if action == 'list':
             if not staff:
-                volunteer()
+                require_board()
             return self.s.list()[:100]
-        if action in ('availability', 'away'):
-            v = volunteer()
-            if action == 'away':
-                import json
-                self.s.availability(user, json.loads(v['windows']), v['zone'], False)
-            else:
-                raw, zone = data.get('windows'), data.get('zone')
-                if not isinstance(raw, str) or len(raw) > 1000 or not isinstance(zone, str) or len(zone) > 80:
-                    raise RuleError('Supply dated availability and an IANA timezone.')
-                self.s.availability(user, parse_windows(raw, zone, self.s.now()), zone.strip(), True)
-            return None
-        t = self.s.get(number())
+        if action in ('join', 'leave', 'vouch'):
+            require_board()
+            trial = target()
+            if action == 'join':
+                return self.s.join(trial, user)
+            if action == 'leave':
+                return self.s.leave(trial, user)
+            return self.s.vouch(trial, user, data.get('recommendation'), data.get('notes'))
         if action == 'get':
-            if not staff and user not in (t['applicant'], t['owner']):
-                volunteer()
+            t = self.s.get(target())
+            if not staff and user != t['applicant']:
+                require_board()
             return t
-        if action in ('slots', 'propose', 'feedback'):
-            volunteer()
-            if action == 'slots':
-                return self.s.available_slots(t['id'], user)
-            if action == 'propose':
-                return self.s.propose(t['id'], user, ident(data.get('start')), ident(data.get('revision')))
-            self.s.feedback(t['id'], user, data.get('recommendation'), data.get('notes'))
-        elif action == 'applicant_availability':
-            if data.get('revision') is not None and data['revision'] != t['revision']:
-                raise RuleError('This card is old. Open the current trial controls.')
-            raw, zone = data.get('windows'), data.get('zone')
-            if not isinstance(raw, str) or len(raw) > 1000 or not isinstance(zone, str) or len(zone) > 80:
-                raise RuleError('Supply dated availability and an IANA timezone.')
-            self.s.applicant_availability(t['id'], user, parse_windows(raw, zone, self.s.now()), zone.strip())
-        elif action == 'confirm':
-            return self.s.confirm(t['id'], user, ident(data.get('revision')))
-        elif action == 'reopen':
-            rev = data.get('revision')
-            if rev is not None:
-                ident(rev)
-            self.s.reopen(t['id'], user, staff=staff, revision=rev)
-        else:
-            raise RuleError('Unknown trial action.')
-        return None
+        raise RuleError('Unknown trial action.')
 
     def check_destination(self, job, channel):
         t = self.s.get(job['trial'])
-        expected = self.cfg.queue_channel_id if job['kind'] in ('card', 'offer', 'owner') else self.cfg.staff_channel_id if job['kind'] in ('staff', 'feedback') else t['channel']
+        dest = json.loads(job['data']).get('dest') or DESTINATIONS.get(job['kind'], 'trial')
+        expected = {'queue': self.cfg.queue_channel_id, 'staff': self.cfg.staff_channel_id}.get(dest, t['channel'])
         if channel != expected:
             raise RuleError('Delivery receipt does not match its configured destination.')
 
