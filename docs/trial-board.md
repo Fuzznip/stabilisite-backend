@@ -27,9 +27,9 @@ loads the site's trials page.
 
 | When | Message | Where |
 |---|---|---|
-| Trial channel silent for `TRIAL_BOARD_QUIET_DAYS` (3) | "Have you found a time?" | Trial channel, pinging trialist and volunteers. Only once someone has volunteered. |
+| Trial channel silent for `TRIAL_BOARD_QUIET_DAYS` (3) | "Have you found a time?" | Trial channel, naming the trialist and volunteers in the embed (no separate ping line). Only once someone has volunteered. |
 | No volunteer `TRIAL_BOARD_UNCLAIMED_DAYS` (2) after the start, or after the last volunteer stepped back | "Nobody has picked this up" | Queue channel, pinging the trial board role. |
-| No vouch `TRIAL_BOARD_VOUCH_DAYS` (7) after the start | "No vouches yet" | Trial channel, pinging trialist and volunteers. |
+| No vouch `TRIAL_BOARD_VOUCH_DAYS` (7) after the start | "No vouches yet" | Trial channel, naming the trialist and volunteers in the embed (no separate ping line). |
 | `TRIAL_BOARD_CLOSING_DAYS` (5) before the deadline | "This trial ends soon" | Trial channel. |
 | Deadline reached | Staff review needed | Staff channel. |
 
