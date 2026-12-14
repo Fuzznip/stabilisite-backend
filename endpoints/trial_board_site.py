@@ -146,7 +146,8 @@ def trial_board_overview():
         queue=[present_trial(t) for t in queue],
         staff=staff, people=people(ids), now=board.now(),
         days={'trial': settings.trial_days, 'quiet': settings.quiet_days,
-              'vouch': settings.vouch_days, 'closing': settings.closing_days})
+              'vouch': settings.vouch_days, 'closing': settings.closing_days,
+              'unclaimed': settings.unclaimed_days})
 
 
 @app.route('/trial-board/site/trials/<int:number>', methods=['GET'])
@@ -154,10 +155,12 @@ def trial_board_overview():
 def trial_board_trial(number):
     viewer = Viewer(request.args.get('user_id'))
     trial = viewer.run('get', {'number': number})  # enforces who may see it
+    # Staff read every vouch; a board member can read back their own.
     notes = []
-    if viewer.is_staff:
+    if viewer.is_staff or viewer.is_volunteer:
         notes = [{'author': str(r['author']), 'recommendation': r['recommendation'],
-                  'notes': r['notes'], 'created': r['created']} for r in viewer.board.vouches(number)]
+                  'notes': r['notes'], 'created': r['created']} for r in viewer.board.vouches(
+                     number, None if viewer.is_staff else viewer.id)]
     return jsonify(
         trial=present_trial(trial), vouches=notes, people=people(trial_people([trial])),
         paused=viewer.board.paused(), now=viewer.board.now(), me=str(viewer.id),

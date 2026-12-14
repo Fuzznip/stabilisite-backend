@@ -30,10 +30,11 @@ class Settings:
     volunteer_role_ids: list[int]
     trial_days: int = 14
     # Reminders: channel silent this long; no vouch this long after the start;
-    # this long before the trial ends.
+    # this long before the trial ends; no volunteer this long after the start.
     quiet_days: int = 3
     vouch_days: int = 7
     closing_days: int = 5
+    unclaimed_days: int = 2
 
     @classmethod
     def from_env(cls):
@@ -48,14 +49,16 @@ class Settings:
                 int(os.getenv('TRIAL_BOARD_STAFF_CHANNEL_ID', '0')),
                 roles('TRIAL_BOARD_STAFF_ROLE_IDS'), roles('TRIAL_BOARD_VOLUNTEER_ROLE_IDS'),
                 days('TRIAL_BOARD_TRIAL_DAYS', 14), days('TRIAL_BOARD_QUIET_DAYS', 3),
-                days('TRIAL_BOARD_VOUCH_DAYS', 7), days('TRIAL_BOARD_CLOSING_DAYS', 5))
+                days('TRIAL_BOARD_VOUCH_DAYS', 7), days('TRIAL_BOARD_CLOSING_DAYS', 5),
+                days('TRIAL_BOARD_UNCLAIMED_DAYS', 2))
             for value in [result.guild_id, result.queue_channel_id, result.staff_channel_id, *result.staff_role_ids, *result.volunteer_role_ids]:
                 ident(value)
             if (not result.staff_role_ids or not result.volunteer_role_ids or
                 set(result.staff_role_ids) & set(result.volunteer_role_ids) or
                 result.queue_channel_id == result.staff_channel_id or
                 not 1 <= result.trial_days <= 60 or
-                not all(1 <= value <= 60 for value in (result.quiet_days, result.vouch_days, result.closing_days))):
+                not all(1 <= value <= 60 for value in (result.quiet_days, result.vouch_days, result.closing_days,
+                                                    result.unclaimed_days))):
                 raise ValueError()
             return result
         except (ValueError, RuleError):
@@ -64,7 +67,7 @@ class Settings:
 
 def build_board(engine, settings):
     return TrialBoard(engine, quiet_days=settings.quiet_days, vouch_days=settings.vouch_days,
-                      closing_days=settings.closing_days)
+                      closing_days=settings.closing_days, unclaimed_days=settings.unclaimed_days)
 
 
 class Controller:

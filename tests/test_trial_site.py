@@ -130,14 +130,16 @@ def test_board_member_volunteers_vouches_and_staff_closes(client, board):
     assert (closed["status"], closed["outcome"]) == ("closed", "accepted")
 
 
-def test_vouch_notes_reach_staff_only(client, board):
+def test_vouch_notes_reach_staff_and_their_author_only(client, board):
     act(client, BOARD, "vouch", number=board, recommendation="concern", notes="Left mid-raid without a word.")
 
     def detail(user):
         return client.get(f"/trial-board/site/trials/{board}?user_id={user}")
 
     assert detail(STAFF).json["vouches"][0]["notes"] == "Left mid-raid without a word."
-    for user in (BOARD, OTHER_BOARD, TRIALIST):
+    own = detail(BOARD).json["vouches"]                         # a member can read back what they wrote
+    assert [(v["author"], v["notes"]) for v in own] == [(BOARD, "Left mid-raid without a word.")]
+    for user in (OTHER_BOARD, TRIALIST):
         body = detail(user)
         assert body.status_code == 200
         assert body.json["vouches"] == []

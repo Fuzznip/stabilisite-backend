@@ -29,8 +29,9 @@ class RuleError(ValueError):
 
 
 class TrialBoard:
-    def __init__(self, engine, clock=time.time, quiet_days=3, vouch_days=7, closing_days=5):
+    def __init__(self, engine, clock=time.time, quiet_days=3, vouch_days=7, closing_days=5, unclaimed_days=2):
         self.engine, self.clock = engine, clock
+        self.unclaimed = unclaimed_days * DAY
         self.quiet, self.vouch_after, self.closing = quiet_days * DAY, vouch_days * DAY, closing_days * DAY
 
     def now(self):
@@ -224,9 +225,13 @@ class TrialBoard:
             self.audit(c, user, 'vouch', trial)
             return t
 
-    def vouches(self, trial):
+    def vouches(self, trial, author=None):
+        """Vouches on a trial with their notes; pass `author` for just that member's own."""
+        query = sa.select(F).where(F.c.trial == trial)
+        if author is not None:
+            query = query.where(F.c.author == author)
         with self.engine.connect() as c:
-            return [dict(r) for r in c.execute(sa.select(F).where(F.c.trial == trial).order_by(F.c.id)).mappings()]
+            return [dict(r) for r in c.execute(query.order_by(F.c.id)).mappings()]
 
     def close(self, trial, actor, outcome):
         if outcome not in ('accepted', 'declined', 'withdrawn'):
@@ -272,13 +277,21 @@ class TrialBoard:
                 if t['vouches']:
                     continue  # the board has done its part; staff decide from here
                 if now >= t['created'] + self.vouch_after:
-                    self.enqueue(c, t, 'nudge', {'event': 'week', 'dest': 'queue'}, 'week', once=True)
-                # Quiet: nobody has written since the trial started or the last message.
+                    self.enqueue(c, t, 'nudge', {'event': 'week', 'dest': in_channel}, 'week', once=True)
+                if not t['volunteers']:
+                    # Nobody has picked it up: ping the board, once per time it sits unclaimed.
+                    left = c.execute(sa.select(sa.func.max(A.c.created)).where(
+                        A.c.trial == ident, A.c.action == 'leave')).scalar()
+                    since = max(t['created'], left or 0)
+                    if now - since >= self.unclaimed:
+                        self.enqueue(c, t, 'nudge', {'event': 'unclaimed', 'dest': 'queue'},
+                                     f'unclaimed:{since}', once=True)
+                    continue
+                # Quiet: nobody has written since a volunteer joined or the last message.
                 # One reminder per silence; it re-arms once someone talks again.
                 since = max(t['created'], t['last_activity'] or 0)
                 if now - since >= self.quiet and (t['nudged'] or 0) < since:
-                    dest = in_channel if t['volunteers'] else 'queue'
-                    self.enqueue(c, t, 'nudge', {'event': 'quiet', 'dest': dest}, f'quiet:{since}', once=True)
+                    self.enqueue(c, t, 'nudge', {'event': 'quiet', 'dest': in_channel}, f'quiet:{since}', once=True)
                     c.execute(T.update().where(T.c.id == ident).values(nudged=now))
 
     # ---- delivery worker

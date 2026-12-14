@@ -193,12 +193,35 @@ class TrialBoardTests(unittest.TestCase):
         self.s.tick()
         self.assertEqual(self.nudges(t['id']).count('quiet'), 2)
 
-    def test_quiet_reminder_goes_to_the_board_when_nobody_has_picked_the_trial_up(self):
+    def test_board_is_pinged_when_nobody_picks_a_trial_up_for_two_days(self):
         self.ready()
         t = self.trial()
-        self.now += 3 * DAY
+        self.now += 2 * DAY - 60
         self.s.tick()
-        self.assertEqual(self.jobs(t['id'])[-1], ('nudge', {'event': 'quiet', 'dest': 'queue'}))
+        self.assertEqual(self.nudges(t['id']), [])
+        self.now += 60
+        self.s.tick()
+        self.assertEqual(self.jobs(t['id'])[-1], ('nudge', {'event': 'unclaimed', 'dest': 'queue'}))
+        self.now += 4 * DAY
+        self.s.tick()
+        # Once, and no quiet reminder in a channel with no volunteer to talk to.
+        self.assertEqual(self.nudges(t['id']), ['unclaimed'])
+
+    def test_unclaimed_ping_rearms_when_the_last_volunteer_steps_back(self):
+        self.ready()
+        t = self.trial()
+        self.now += DAY
+        self.s.join(t['id'], 10)
+        self.now += 2 * DAY
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), [])                 # picked up in time
+        self.s.leave(t['id'], 10)
+        self.now += 2 * DAY - 60
+        self.s.tick()
+        self.assertNotIn('unclaimed', self.nudges(t['id']))
+        self.now += 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']).count('unclaimed'), 1)
 
     def test_week_reminder_only_without_vouches(self):
         self.ready()
@@ -206,7 +229,7 @@ class TrialBoardTests(unittest.TestCase):
         self.s.vouch(vouched['id'], 10, 'recommend', 'Ran a few raids together.')
         self.now += 7 * DAY
         self.s.tick()
-        self.assertIn('week', self.nudges(quiet['id']))
+        self.assertIn(('nudge', {'event': 'week', 'dest': 'trial'}), self.jobs(quiet['id']))
         self.assertEqual(self.nudges(vouched['id']), [])          # vouched trials are left alone
         self.s.tick()
         self.assertEqual(self.nudges(quiet['id']).count('week'), 1)

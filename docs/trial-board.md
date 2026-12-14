@@ -15,7 +15,7 @@ work. Off unless `TRIAL_BOARD_ENABLED=true`; the board starts paused.
    your trial board volunteers") and let into that channel.
 3. They arrange a time in the channel and play. Nothing is scheduled here.
 4. Board members who took part leave a vouch: a recommendation and a note, for
-   staff only. Vouching without volunteering first is fine; it counts them in.
+   staff and their author only. Vouching without volunteering first is fine; it counts them in.
 5. Staff read the vouches and record the outcome. Ranks and roles are untouched.
 
 The trialist only ever needs Discord.
@@ -27,13 +27,14 @@ loads the site's trials page.
 
 | When | Message | Where |
 |---|---|---|
-| Trial channel silent for `TRIAL_BOARD_QUIET_DAYS` (3) | "Have you found a time?" | Trial channel, pinging trialist and volunteers. If nobody has volunteered, the board's queue channel instead. |
-| No vouch `TRIAL_BOARD_VOUCH_DAYS` (7) after the start | "No vouches yet" | Queue channel, pinging the volunteers. |
+| Trial channel silent for `TRIAL_BOARD_QUIET_DAYS` (3) | "Have you found a time?" | Trial channel, pinging trialist and volunteers. Only once someone has volunteered. |
+| No volunteer `TRIAL_BOARD_UNCLAIMED_DAYS` (2) after the start, or after the last volunteer stepped back | "Nobody has picked this up" | Queue channel, pinging the trial board role. |
+| No vouch `TRIAL_BOARD_VOUCH_DAYS` (7) after the start | "No vouches yet" | Trial channel, pinging trialist and volunteers. |
 | `TRIAL_BOARD_CLOSING_DAYS` (5) before the deadline | "This trial ends soon" | Trial channel. |
 | Deadline reached | Staff review needed | Staff channel. |
 
 The quiet reminder fires once per silence and re-arms when someone writes again.
-Quiet and week reminders stop once a trial has a vouch. "Silent" is measured from
+Quiet, unclaimed and week reminders stop once a trial has a vouch. "Silent" is measured from
 the last message the bot reported (`activity`), a volunteer joining, or the start.
 Deadlines never close or decide anything.
 
@@ -91,7 +92,7 @@ same rules as the bot. Discord IDs are returned as strings.
   board, plus their own open trial. The site uses it to decide who sees the
   Trials tab and to show a trialist their trial on their own profile page.
 - `GET /trial-board/site/overview?user_id=`
-- `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff only)
+- `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff; a board member also gets their own)
 - `POST /trial-board/site/actions` `{user_id, action, data}` with `join`, `leave`,
   `vouch`, `close`, `pause`, `resume`
 
