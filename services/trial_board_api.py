@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from flask import Blueprint, jsonify, request
-from services.trial_board_windows import RuleError, parse_windows
+from services.trial_board_windows import RuleError, check_windows, parse_windows
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +86,17 @@ class Controller:
 
         def number():
             return ident(data.get('number'), 'Trial ID')
+
+        def windows():
+            """Discord sends typed text; the website sends UTC timestamp pairs."""
+            raw, zone = data.get('windows'), data.get('zone')
+            if not isinstance(zone, str) or not zone.strip() or len(zone) > 80:
+                raise RuleError('Supply dated availability and an IANA timezone.')
+            if isinstance(raw, list):
+                return check_windows(raw, self.s.now()), zone.strip()
+            if not isinstance(raw, str) or len(raw) > 1000:
+                raise RuleError('Supply dated availability and an IANA timezone.')
+            return parse_windows(raw, zone, self.s.now()), zone.strip()
 
         internal = {'bootstrap', 'dispatch', 'ack', 'suspend', 'role', 'roles'}
         if action in internal:
@@ -180,10 +191,7 @@ class Controller:
                 import json
                 self.s.availability(user, json.loads(v['windows']), v['zone'], False)
             else:
-                raw, zone = data.get('windows'), data.get('zone')
-                if not isinstance(raw, str) or len(raw) > 1000 or not isinstance(zone, str) or len(zone) > 80:
-                    raise RuleError('Supply dated availability and an IANA timezone.')
-                self.s.availability(user, parse_windows(raw, zone, self.s.now()), zone.strip(), True)
+                self.s.availability(user, *windows(), True)
             return None
         t = self.s.get(number())
         if action == 'get':
@@ -200,10 +208,7 @@ class Controller:
         elif action == 'applicant_availability':
             if data.get('revision') is not None and data['revision'] != t['revision']:
                 raise RuleError('This card is old. Open the current trial controls.')
-            raw, zone = data.get('windows'), data.get('zone')
-            if not isinstance(raw, str) or len(raw) > 1000 or not isinstance(zone, str) or len(zone) > 80:
-                raise RuleError('Supply dated availability and an IANA timezone.')
-            self.s.applicant_availability(t['id'], user, parse_windows(raw, zone, self.s.now()), zone.strip())
+            self.s.applicant_availability(t['id'], user, *windows())
         elif action == 'confirm':
             return self.s.confirm(t['id'], user, ident(data.get('revision')))
         elif action == 'reopen':

@@ -48,8 +48,26 @@ An explicit UTC offset can disambiguate fall-back times. Reject spring gaps.
         if end - start > 12 * 3600:
             raise RuleError("Each window must be at most 12 hours.")
         result.append([start, end])
-    if not 1 <= len(result) <= 5:
+    return check_windows(result, now, checked=True)
+
+
+def check_windows(windows, now=None, checked=False):
+    """Validate `[[start, end], ...]` UTC timestamps, as the website sends them."""
+    now = int(time.time()) if now is None else now
+    if not isinstance(windows, list) or not 1 <= len(windows) <= 5:
         raise RuleError("Provide 1–5 windows (2–3 is ideal).")
+    result = []
+    for window in windows:
+        if (not isinstance(window, (list, tuple)) or len(window) != 2
+                or any(type(value) is not int for value in window)):
+            raise RuleError("Each window needs a start and an end time.")
+        start, end = window
+        if not checked:
+            if not now + 300 <= start < end <= now + 21 * 86400:
+                raise RuleError("Choose future windows at least 5 minutes away and within the next 21 days.")
+            if end - start > 12 * 3600:
+                raise RuleError("Each window must be at most 12 hours.")
+        result.append([start, end])
     result.sort()
     if any(a[1] > b[0] for a, b in zip(result, result[1:])):
         raise RuleError("Availability windows must not overlap.")
