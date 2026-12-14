@@ -153,7 +153,7 @@ def test_only_board_members_act_and_only_listed_actions_exist(client, board):
         assert act(client, user, "join", number=board).status_code == 409
         assert act(client, user, "vouch", number=board, recommendation="recommend", notes="Pretend vouch.").status_code == 409
     assert act(client, STRANGER, "pause").status_code == 409
-    for action in ("roles", "role", "activity", "dispatch", "ack", "create", "recover"):
+    for action in ("roles", "role", "activity", "dispatch", "ack", "create", "problem", "suspend"):
         assert act(client, STAFF, action, users=[1], channel=900).status_code == 400
     assert act(client, None, "join", number=board).status_code == 409
     assert overview(client, BOARD)["queue"][0]["volunteers"] == [BOARD]
@@ -167,3 +167,30 @@ def test_staff_pause_from_the_site_and_feature_switch(client, board, monkeypatch
     monkeypatch.setenv("TRIAL_BOARD_ENABLED", "false")
     assert client.get(f"/trial-board/site/overview?user_id={STAFF}").status_code == 503
     assert act(client, STAFF, "pause").status_code == 503
+
+
+def test_staff_see_and_settle_messages_that_did_not_send(client, board):
+    with app.app_context():
+        service = TrialBoard(db.engine)
+        service.acquire_worker("bot")
+        first = service.next_job("bot")
+        service.finish_job(first, "failed", error="Discord transport failure")
+        service.report_problem("Trial staff channel: the bot cannot send messages there.")
+
+    staff = overview(client, STAFF)["staff"]
+    assert staff["bot_problem"] == "Trial staff channel: the bot cannot send messages there."
+    assert staff["issues"] == [
+        {"id": first["id"], "trial": board, "kind": first["kind"], "status": "failed", "applicant": TRIALIST}]
+
+    # Staff only; and a receipt cannot be recorded from the site.
+    assert act(client, BOARD, "recover", delivery=first["id"], status="pending").status_code == 409
+    assert act(client, STAFF, "recover", delivery=first["id"], status="sent", message=1, channel=100).status_code == 400
+    assert act(client, STAFF, "recover", delivery=first["id"], status="pending").status_code == 200
+    assert overview(client, STAFF)["staff"]["issues"] == []
+
+    with app.app_context():
+        second = service.next_job("bot")
+        assert second["id"] == first["id"]
+        service.finish_job(second, "uncertain", error="Discord transport failure")
+    assert act(client, STAFF, "recover", delivery=first["id"], status="cancelled").status_code == 200
+    assert overview(client, STAFF)["staff"]["issues"] == []

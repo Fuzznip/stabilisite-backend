@@ -76,6 +76,18 @@ class TrialBoard:
             c.execute(state.update().where(state.c.id == 1).values(paused=value))
             self.audit(c, actor, 'pause' if value else 'resume')
 
+    def problem(self):
+        """What the bot last said is stopping it from sending, or None."""
+        with self.engine.connect() as c:
+            return c.execute(sa.select(state.c.problem).where(state.c.id == 1)).scalar_one()
+
+    def report_problem(self, text):
+        """The bot found (or, with None, no longer has) a channel or configuration problem."""
+        if text is not None and (not isinstance(text, str) or not 1 <= len(text.strip()) <= 300):
+            raise RuleError('Describe the problem in 1–300 characters, or clear it.')
+        with self.tx() as c:
+            c.execute(state.update().where(state.c.id == 1).values(problem=text.strip() if text else None))
+
     # ---- board membership: the Discord role is the source of truth
 
     def volunteer(self, user):
@@ -184,7 +196,7 @@ class TrialBoard:
             t = self._open(c, trial)
             self._board_member(c, t, user)
             if user in t['volunteers']:
-                raise RuleError('You are already one of their volunteers.')
+                raise RuleError('You are already on this trial.')
             c.execute(S.insert().values(trial=trial, user_id=user, created=self.now()))
             # A new volunteer restarts the quiet clock: they have a few days to say hello.
             c.execute(T.update().where(T.c.id == trial).values(last_activity=self.now()))
@@ -198,7 +210,7 @@ class TrialBoard:
             self.require_running(c)
             t = self._open(c, trial)
             if user not in t['volunteers']:
-                raise RuleError('You are not one of their volunteers.')
+                raise RuleError('You are not on this trial.')
             c.execute(S.delete().where(S.c.trial == trial, S.c.user_id == user))
             t = self.changed(c, trial)
             self.enqueue(c, t, 'left', {'user': user}, str(user))
@@ -332,7 +344,8 @@ class TrialBoard:
         with self.tx() as c:
             current = self.one(c, J, J.c.id == job['id'])
             if reconciliation:
-                if current['status'] not in ('failed', 'uncertain') or status not in ('pending', 'sent'):
+                # Staff settle it: send again, record where it landed, or drop it.
+                if current['status'] not in ('failed', 'uncertain') or status not in ('pending', 'sent', 'cancelled'):
                     raise RuleError('Only unresolved deliveries can be reconciled.')
             elif current['status'] != 'sending' or not job.get('claim_token') or job['claim_token'] != current['claim_token']:
                 # Idempotent acknowledgement after a lost HTTP response.
@@ -349,7 +362,10 @@ class TrialBoard:
 
     def issues(self):
         with self.engine.connect() as c:
-            return [dict(r) for r in c.execute(sa.select(J.c.id, J.c.trial, J.c.kind, J.c.status).where(J.c.status.in_(['uncertain', 'failed'])).order_by(J.c.id)).mappings()]
+            return [dict(r) for r in c.execute(
+                sa.select(J.c.id, J.c.trial, J.c.kind, J.c.status, T.c.applicant)
+                .join(T, T.c.id == J.c.trial)
+                .where(J.c.status.in_(['uncertain', 'failed'])).order_by(J.c.id)).mappings()]
 
     def feedback_record(self, ident):
         with self.engine.connect() as c:

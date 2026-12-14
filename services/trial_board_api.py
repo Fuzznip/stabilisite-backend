@@ -108,7 +108,7 @@ class Controller:
                 return ident(data['number'], 'Trial ID')
             return self.s.open_trial_for(ident(data.get('applicant'), 'Member ID'))
 
-        internal = {'bootstrap', 'dispatch', 'ack', 'suspend', 'role', 'roles', 'activity', 'channels'}
+        internal = {'bootstrap', 'dispatch', 'ack', 'suspend', 'problem', 'role', 'roles', 'activity', 'channels'}
         if action in internal:
             if actor is not None:
                 raise RuleError('This operation is for the Discord transport only.')
@@ -116,8 +116,15 @@ class Controller:
                 return {'config': asdict(self.cfg), 'paused': self.s.paused(), 'channels': self.s.channels()}
             if action == 'channels':
                 return self.s.channels()
+            if action == 'problem':
+                # The bot holds its messages while a channel or its configuration is
+                # wrong, says so here for staff to see on the website, and clears
+                # it (message null) once fixed. Nothing needs resuming afterwards.
+                self.s.report_problem(data.get('message'))
+                return None
             if action == 'suspend':
-                self.s.pause(True, 0)
+                # Bots from before `problem` existed. It no longer pauses the board.
+                self.s.report_problem('The bot found a problem with the trial channels or its configuration.')
                 return None
             if action == 'role':
                 if type(data.get('present')) is not bool:
@@ -185,8 +192,9 @@ class Controller:
             elif action == 'recover':
                 job = self.s.job(ident(data.get('delivery')))
                 status = data.get('status')
-                if status not in ('pending', 'sent'):
-                    raise RuleError('Choose a verified receipt or an explicit retry.')
+                # pending: send it again. sent: here is where it landed. cancelled: drop it.
+                if status not in ('pending', 'sent', 'cancelled'):
+                    raise RuleError('Choose a retry, a verified receipt, or to drop the message.')
                 if status == 'sent':
                     ident(data.get('message'), 'Message ID')
                     self.check_destination(job, data.get('channel'))

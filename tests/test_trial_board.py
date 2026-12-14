@@ -37,7 +37,7 @@ class TrialBoardTests(unittest.TestCase):
         self.engine = self.base.execution_options(schema_translate_map={'new_stability': self.schema})
         metadata.create_all(self.engine)
         with self.engine.begin() as c:
-            c.execute(state.insert().values(id=1, paused=True))
+            c.execute(state.insert().values(id=1))
         self.now = int(datetime(2026, 11, 6, 12, tzinfo=timezone.utc).timestamp())
         self.s = TrialBoard(self.engine, clock=lambda: self.now)
         self.cfg = Settings(1, 100, 200, [300], [400])
@@ -67,7 +67,6 @@ class TrialBoardTests(unittest.TestCase):
         return response.json['result']
 
     def ready(self):
-        self.s.pause(False, 99)
         self.s.sync_roles([10, 11])
 
     def trial(self, user=1):
@@ -96,7 +95,6 @@ class TrialBoardTests(unittest.TestCase):
     # ---- the workflow
 
     def test_end_to_end_via_http(self):
-        self.result('resume', self.staff)
         self.result('roles', users=[10, 11])
         t = self.result('create', self.staff, applicant=1, channel=151, request_id='app:123')
         self.assertEqual((t['status'], t['deadline']), ('open', self.now + 14 * DAY))
@@ -322,10 +320,30 @@ class TrialBoardTests(unittest.TestCase):
         self.assertEqual(self.call('health', self.user).status_code, 409)
         self.assertEqual(self.call('dispatch', self.user, worker='test').status_code, 409)
 
-    def test_pause_default_and_readonly_status(self):
-        self.assertTrue(self.result('health', self.staff)['paused'])
-        self.assertEqual(self.call('create', self.staff, applicant=1, channel=151, request_id='a').status_code, 409)
+    def test_board_runs_until_staff_pause_it(self):
+        self.assertFalse(self.result('bootstrap')['paused'])
+        self.result('create', self.staff, applicant=1, channel=151, request_id='a')
+        self.assertEqual(self.call('pause', self.user).status_code, 409)
+        self.result('pause', self.staff)
+        self.assertEqual(self.call('create', self.staff, applicant=2, channel=152, request_id='b').status_code, 409)
         self.assertIsNone(self.result('dispatch', worker='test'))
+        self.result('resume', self.staff)
+        self.assertEqual(self.result('dispatch', worker='test')['job']['kind'], 'card')
+
+    def test_bot_reports_a_problem_without_pausing_and_clears_it(self):
+        self.assertIsNone(self.s.problem())
+        self.result('problem', message='Trial board channel: visible to @everyone.')
+        self.assertEqual(self.s.problem(), 'Trial board channel: visible to @everyone.')
+        self.assertFalse(self.s.paused())
+        self.result('problem', message=None)
+        self.assertIsNone(self.s.problem())
+        # Older bots asked for a pause here; that is now only a recorded problem.
+        self.result('suspend')
+        self.assertFalse(self.s.paused())
+        self.assertIsNotNone(self.s.problem())
+        self.assertEqual(self.call('problem', self.staff, message='x').status_code, 409)
+        self.assertEqual(self.call('problem', message='x' * 301).status_code, 409)
+        self.assertEqual(self.call('problem', message=5).status_code, 409)
 
     def test_bootstrap_lists_the_channels_to_watch(self):
         self.ready()
@@ -350,6 +368,7 @@ class TrialBoardTests(unittest.TestCase):
             self.s.create(2, 151, 14, 99, 'app:123')
 
     def test_intake_trial_can_start_paused_without_a_channel(self):
+        self.s.pause(True, 99)
         with self.assertRaises(RuleError):
             self.s.create(1, 151, 14, 99)
         t = self.s.create(1, None, 14, None, external_key='application:a:1', allow_paused=True)
@@ -462,8 +481,29 @@ class TrialBoardTests(unittest.TestCase):
         self.result('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='uncertain')
         self.assertEqual(self.call('recover', self.user, delivery=job['id'], status='pending').status_code, 409)
         self.assertEqual(self.call('recover', self.staff, delivery=job['id'], status='sent', message=999, channel=200).status_code, 409)
+        self.assertEqual([(i['id'], i['applicant']) for i in self.s.issues()], [(job['id'], 1)])
         self.result('recover', self.staff, delivery=job['id'], status='sent', message=999, channel=100)
         self.assertEqual(self.s.issues(), [])
+
+    def test_staff_can_resend_or_drop_a_message_that_did_not_send(self):
+        self.ready()
+        self.trial()
+
+        def fail_next():
+            job = self.result('dispatch', worker='one')['job']
+            self.result('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='failed')
+            return job
+        job = fail_next()
+        self.assertIsNone(self.result('dispatch', worker='one'))      # the trial waits on it
+        self.result('recover', self.staff, delivery=job['id'], status='pending')
+        again = fail_next()
+        self.assertEqual(again['id'], job['id'])
+        self.result('recover', self.staff, delivery=job['id'], status='cancelled')
+        self.assertEqual(self.s.job(job['id'])['status'], 'cancelled')
+        self.assertEqual(self.s.issues(), [])
+        self.assertNotEqual(self.result('dispatch', worker='one')['job']['id'], job['id'])
+        # Only something unresolved can be settled.
+        self.assertEqual(self.call('recover', self.staff, delivery=job['id'], status='cancelled').status_code, 409)
 
     # ---- schema
 
@@ -477,9 +517,10 @@ class TrialBoardTests(unittest.TestCase):
             spec.loader.exec_module(module)
             return module
         created, simplified = load('024_add_trial_board.py'), load('026_simplify_trial_board.py')
+        running = load('027_trial_board_runs_by_default.py')
         # Alembic's column operations ignore the schema translation these tests
-        # isolate themselves with, so point that migration at the test schema.
-        simplified.SCHEMA = self.schema
+        # isolate themselves with, so point those migrations at the test schema.
+        simplified.SCHEMA = running.SCHEMA = self.schema
 
         def columns():
             inspector = sa.inspect(self.base)
@@ -489,12 +530,15 @@ class TrialBoardTests(unittest.TestCase):
             with Operations.context(MigrationContext.configure(c)):
                 created.upgrade()
                 simplified.upgrade()
-            self.assertTrue(c.execute(sa.select(state.c.paused)).scalar_one())
+                self.assertTrue(c.execute(sa.select(state.c.paused)).scalar_one())
+                running.upgrade()
+            self.assertFalse(c.execute(sa.select(state.c.paused)).scalar_one())
         migrated = columns()
         expected = {t.name: {c.name: c.nullable for c in t.columns} for t in metadata.sorted_tables}
         self.assertEqual(migrated, expected)
         with self.engine.begin() as c:
             with Operations.context(MigrationContext.configure(c)):
+                running.downgrade()
                 simplified.downgrade()
             c.execute(sa.select(sa.column('owner'), sa.column('windows'), sa.column('duration'))
                       .select_from(sa.table('trial_board_trials', schema=self.schema)))
