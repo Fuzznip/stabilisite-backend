@@ -96,9 +96,28 @@ def test_each_person_sees_their_own_part(client, board):
     assert member["people"][TRIALIST]["name"] == "Player 4"
 
     assert trialist["queue"] == [] and trialist["staff"] is None
-    assert [t["id"] for t in trialist["my_trials"]] == [board]
+    assert stranger["queue"] == [] and stranger["staff"] is None
 
-    assert stranger["queue"] == [] and stranger["my_trials"] == [] and stranger["staff"] is None
+
+def test_profile_summary_shows_a_member_their_own_trial(client, board):
+    def me(user):
+        response = client.get(f"/trial-board/site/me?user_id={user}")
+        assert response.status_code == 200, response.json
+        return response.json
+
+    mine = me(TRIALIST)
+    assert (mine["is_staff"], mine["is_volunteer"]) == (False, False)
+    assert mine["trial"]["id"] == board
+    assert mine["trial"]["volunteers"] == [BOARD]
+    assert mine["people"][BOARD]["name"] == "Player 2"      # so the page can name their volunteers
+    assert mine["trial_days"] == 14
+
+    assert me(BOARD)["is_volunteer"] is True and me(BOARD)["trial"] is None
+    assert me(STAFF)["is_staff"] is True
+    assert me(STRANGER) == dict(me(STRANGER), is_staff=False, is_volunteer=False, trial=None, people={})
+
+    act(client, STAFF, "close", number=board, outcome="accepted")
+    assert me(TRIALIST)["trial"] is None                     # finished trials drop off the profile
 
 
 def test_board_member_volunteers_vouches_and_staff_closes(client, board):

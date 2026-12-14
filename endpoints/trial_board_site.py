@@ -2,6 +2,7 @@
 
 Trialists do everything in their Discord channel; the site is where board
 members pick up trials and leave vouches, and where staff record outcomes.
+A trialist's only view is `/me`, which their own profile page shows.
 
 The website server tells us who is signed in (`user_id`, a Discord ID), exactly
 as it does for every other endpoint. What that person may do is decided here:
@@ -94,6 +95,22 @@ def guarded(handler):
     return wrapper
 
 
+@app.route('/trial-board/site/me', methods=['GET'])
+@guarded
+def trial_board_me():
+    """What one member needs to know: are they on the board, and their own open trial."""
+    viewer = Viewer(request.args.get('user_id'))
+    with db.engine.connect() as c:
+        found = c.execute(sa.select(T.c.id).where(
+            T.c.applicant == viewer.id, T.c.status.not_in(['closed', 'cancelled']))).scalar()
+    trial = viewer.board.get(found) if found else None
+    return jsonify(
+        is_staff=viewer.is_staff, is_volunteer=viewer.is_volunteer,
+        trial=present_trial(trial) if trial else None,
+        people=people(trial['volunteers']) if trial else {},
+        now=viewer.board.now(), trial_days=viewer.settings.trial_days)
+
+
 @app.route('/trial-board/site/overview', methods=['GET'])
 @guarded
 def trial_board_overview():
@@ -106,8 +123,6 @@ def trial_board_overview():
     if viewer.is_staff or viewer.is_volunteer:
         queue = board.list()
     with db.engine.connect() as c:
-        mine = [board.get(i) for i in c.execute(
-            sa.select(T.c.id).where(T.c.applicant == viewer.id).order_by(T.c.id.desc()).limit(3)).scalars().all()]
         if viewer.is_staff:
             closed = [board.get(i) for i in c.execute(
                 sa.select(T.c.id).where(T.c.status == 'closed').order_by(T.c.id.desc()).limit(20)).scalars().all()]
@@ -122,13 +137,13 @@ def trial_board_overview():
                 'queued_messages': c.execute(
                     sa.select(sa.func.count()).select_from(J).where(J.c.status == 'pending')).scalar_one(),
             }
-    ids = trial_people(mine + queue)
+    ids = trial_people(queue)
     if staff:
         ids += staff['members'] + trial_people(closed)
     settings = viewer.settings
     return jsonify(
         paused=board.paused(), is_staff=viewer.is_staff, is_volunteer=viewer.is_volunteer, me=str(viewer.id),
-        my_trials=[present_trial(t) for t in mine], queue=[present_trial(t) for t in queue],
+        queue=[present_trial(t) for t in queue],
         staff=staff, people=people(ids), now=board.now(),
         days={'trial': settings.trial_days, 'quiet': settings.quiet_days,
               'vouch': settings.vouch_days, 'closing': settings.closing_days})

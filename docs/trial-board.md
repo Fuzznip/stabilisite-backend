@@ -86,6 +86,9 @@ Under the normal `X-API-Key`. The site server passes the signed-in user's Discor
 ID as `user_id`; the backend works out staff/board/trialist itself and runs the
 same rules as the bot. Discord IDs are returned as strings.
 
+- `GET /trial-board/site/me?user_id=`: whether this member is staff or on the
+  board, plus their own open trial. The site uses it to decide who sees the
+  Trials tab and to show a trialist their trial on their own profile page.
 - `GET /trial-board/site/overview?user_id=`
 - `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff only)
 - `POST /trial-board/site/actions` `{user_id, action, data}` with `join`, `leave`,
