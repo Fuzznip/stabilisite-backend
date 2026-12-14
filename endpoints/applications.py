@@ -2,12 +2,15 @@ from app import app, db
 from helper.helpers import ModelEncoder
 from helper.time_utils import parse_time_to_seconds
 from helper.set_discord_role import *
-from helper.discord_helper import create_discord_text_channel, set_discord_nickname, send_discord_dm
+from helper.discord_helper import create_discord_text_channel, set_discord_nickname, send_discord_dm, discord_sync_enabled
 from flask import request
 from models.models import ClanApplications, Users, RaidTierApplication, RaidTiers, RaidTierLog, ClanRanks, RankApplications
 from models.models import DiaryApplications, DiaryTasks, ClanPointsLog, DiaryCompletionLog
 from helper.clan_points_helper import increment_clan_points, PointTag
-from helper.application_notifications import notify_clan_application, notify_application_submitted
+from helper.application_notifications import (
+    notify_clan_application, notify_application_submitted, send_below_requirements_message, send_clan_invitation,
+)
+from helper.clan_requirements import check_clan_requirements, clan_requirements, TOTAL_LEVEL, COMBAT_LEVEL
 import json, datetime
 import logging
 
@@ -54,60 +57,123 @@ def get_applications():
         data.append(row.serialize())
     return data
 
+# Clan application lifecycle:
+#   Pending  -> staff accept  -> Invited  (applicant added to their channel, invitation sent)
+#   Invited  -> start trial   -> Accepted (applicant becomes a Trialist)
+#   Pending or Invited -> reject/cancel -> Rejected
+# An application whose account is below the minimum requirements stays Pending
+# but can only be rejected.
+CLAN_APPLICATION_ANSWERS = ("runescape_name", "referral", "reason", "goals")
+REAPPLY_COOLDOWN_DAYS = 30
+
+
+def _days_since(timestamp):
+    if timestamp is None:
+        return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=datetime.timezone.utc)
+    return (datetime.datetime.now(datetime.timezone.utc) - timestamp).days
+
+
+def _record_requirements_check(application, results):
+    """Stores the hiscores check on the application. `results` is None when the lookup failed."""
+    if results is None:
+        application.meets_requirements = None
+        application.total_level = None
+        application.combat_level = None
+        return
+    actual = {result.name: result.actual for result in results}
+    application.meets_requirements = all(result.met for result in results)
+    application.total_level = actual.get(TOTAL_LEVEL)
+    application.combat_level = actual.get(COMBAT_LEVEL)
+
+
+def _clan_application_json(application):
+    minimums = clan_requirements()
+    return json.dumps({
+        **application.serialize(),
+        "minimum_total_level": minimums[TOTAL_LEVEL],
+        "minimum_combat_level": minimums[COMBAT_LEVEL],
+    }, cls=ModelEncoder)
+
+
 @app.route("/applications", methods=['POST'])
 def create_application():
-    data = ClanApplications(**request.get_json())
-    if data is None:
-        return "No JSON received", 400
-    user = Users.query.filter_by(discord_id=data.user_id).first()
+    body = request.get_json()
+    if not body or not body.get("user_id") or not body.get("runescape_name"):
+        return "user_id and runescape_name are required", 400
+    user_id = str(body["user_id"])
+
+    user = Users.query.filter_by(discord_id=user_id).first()
     if user and user.is_member and user.is_active:
         return "User is already a member", 400
-    application = ClanApplications.query.filter_by(user_id=data.user_id).first()
+
+    application = ClanApplications.query.filter_by(user_id=user_id).order_by(ClanApplications.timestamp.desc()).first()
+    reuse = False
     if application is not None:
-        if application.status == "Pending":
+        if application.status == "Pending" and application.meets_requirements is False:
+            # Below the minimums last time: applying again re-runs the check.
+            reuse = True
+        elif application.status in ("Pending", "Invited"):
             return "Application already exists and is pending", 400
         elif application.status == "Accepted":
-            if user and user.is_member and user.is_active:
-                return "User is already a member", 400
-            else:
-                application.status = "Pending"
-                application.verdict_timestamp = None
-                application.verdict_reason = None
-                db.session.commit()
-                add_discord_role(user, "Applied")
-                remove_discord_roles(user, ["Guest", "Applicant"])
-                notify_clan_application(application)
-                return "Application status updated to pending", 200
+            # A former member applying again.
+            reuse = True
         elif application.status == "Rejected":
-            if (datetime.datetime.now(datetime.timezone.utc) - application.verdict_timestamp).days < 30:
+            # No cooldown after a requirements rejection: they were told to come back once they qualify.
+            days = _days_since(application.verdict_timestamp)
+            if application.meets_requirements is not False and days is not None and days < REAPPLY_COOLDOWN_DAYS:
                 return "User has been rejected less than 30 days ago", 400
 
-    data.id = None
-    data.timestamp = datetime.datetime.now(datetime.timezone.utc)
-    db.session.add(data)
+    if not reuse:
+        application = ClanApplications(user_id=user_id)
+        db.session.add(application)
+    for field in CLAN_APPLICATION_ANSWERS:
+        setattr(application, field, body.get(field))
+    application.status = "Pending"
+    application.verdict_reason = None
+    application.verdict_timestamp = None
+    application.timestamp = datetime.datetime.now(datetime.timezone.utc)
+
+    results = check_clan_requirements(application.runescape_name)
+    _record_requirements_check(application, results)
+    below_requirements = application.meets_requirements is False
 
     if user is None:
         user = Users()
-        user.discord_id = data.user_id
+        user.discord_id = user_id
         user.rank_points = 0
         user.is_admin = False
         user.diary_points = 0
         user.event_points = 0
         db.session.add(user)
 
-    user.runescape_name = data.runescape_name
-    user.rank = "Applied"
+    user.runescape_name = application.runescape_name
     user.is_member = False
     user.is_active = True
     user.time_points = 0
+    if not below_requirements:
+        user.rank = "Applied"
 
     db.session.commit()
-    add_discord_role(user, "Applied")
-    remove_discord_roles(user, ["Guest", "Applicant"])
-    set_discord_nickname(user.discord_id, data.runescape_name)
-    channel_id = create_discord_text_channel(channel_name=f"{data.runescape_name}-application", category="Applications", role_name_list=["Staff"], user_id_list=[data.user_id])
-    notify_clan_application(data, channel_id)
-    return json.dumps(data.serialize(), cls=ModelEncoder)
+
+    # An applicant below the minimums stays a guest in Discord.
+    if not below_requirements:
+        add_discord_role(user, "Applied")
+        remove_discord_roles(user, ["Guest", "Applicant"])
+        set_discord_nickname(user.discord_id, application.runescape_name)
+
+    # Staff-only until the application is accepted; the applicant is added then.
+    if not application.discord_channel_id:
+        channel_id = create_discord_text_channel(channel_name=f"{application.runescape_name}-application", category="Applications", role_name_list=["Staff"])
+        if channel_id:
+            application.discord_channel_id = channel_id
+            db.session.commit()
+
+    notify_clan_application(application, results)
+    if below_requirements:
+        send_below_requirements_message(application)
+    return _clan_application_json(application)
 
 @app.route("/applications/<id>", methods=['GET'])
 def get_application(id):
@@ -141,15 +207,41 @@ def delete_application(id):
     db.session.commit()
     return "Application deleted", 200
 
-@app.route("/applications/<id>/accept", methods=['PUT'])
-def accept_application(id):
+@app.route("/applications/<id>/invite", methods=['PUT'])
+def invite_application(id):
+    """Staff accept a pending application: the applicant is added to their
+    application channel and sent the invitation. The trial starts with /accept."""
     application = ClanApplications.query.filter_by(id=id).first()
     if application is None:
         return "Could not find Application", 404
+    if application.status != "Pending":
+        return "Application is not pending", 400
+    if application.meets_requirements is False:
+        return "Applicant does not meet the minimum requirements", 400
+
+    # Outside production the bot calls are no-ops, so there is nothing to wait on.
+    if discord_sync_enabled() and not send_clan_invitation(application):
+        return "Could not add the applicant to their application channel and send the invitation in Discord", 502
+
+    application.status = "Invited"
+    db.session.commit()
+    return _clan_application_json(application)
+
+@app.route("/applications/<id>/accept", methods=['PUT'])
+def accept_application(id):
+    """Starts the applicant's trial. Only possible once they have been invited."""
+    application = ClanApplications.query.filter_by(id=id).first()
+    if application is None:
+        return "Could not find Application", 404
+    if application.status != "Invited":
+        return "Applicant has not been sent the invitation yet", 400
+    user = Users.query.filter_by(discord_id=application.user_id).first()
+    if user is None:
+        return "Could not find User", 404
+
     application.status = "Accepted"
     application.verdict_timestamp = datetime.datetime.now(datetime.timezone.utc)
 
-    user = Users.query.filter_by(discord_id=application.user_id).first()
     user.rank = "Trialist"
     add_discord_roles(user, ["Trialist", "Member"])
     remove_discord_roles(user, ["Guest", "Applied", "Applicant"])

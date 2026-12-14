@@ -14,6 +14,10 @@ HISCORES_ATTEMPTS = 3
 DEFAULT_MIN_TOTAL_LEVEL = 1750
 DEFAULT_MIN_COMBAT_LEVEL = 110
 
+# Requirement names, as shown to staff and used as keys.
+TOTAL_LEVEL = "Total level"
+COMBAT_LEVEL = "Combat level"
+
 
 @dataclass
 class RequirementResult:
@@ -37,8 +41,8 @@ def _env_int(name: str, default: int) -> int:
 def clan_requirements() -> Dict[str, int]:
     """Current minimums. Read on every call so an env change needs no code change."""
     return {
-        "Total level": _env_int("CLAN_MIN_TOTAL_LEVEL", DEFAULT_MIN_TOTAL_LEVEL),
-        "Combat level": _env_int("CLAN_MIN_COMBAT_LEVEL", DEFAULT_MIN_COMBAT_LEVEL),
+        TOTAL_LEVEL: _env_int("CLAN_MIN_TOTAL_LEVEL", DEFAULT_MIN_TOTAL_LEVEL),
+        COMBAT_LEVEL: _env_int("CLAN_MIN_COMBAT_LEVEL", DEFAULT_MIN_COMBAT_LEVEL),
     }
 
 
@@ -81,7 +85,7 @@ def total_level(levels: Dict[str, int]) -> int:
 
 
 def evaluate_requirements(levels: Dict[str, int]) -> List[RequirementResult]:
-    actual = {"Total level": total_level(levels), "Combat level": combat_level(levels)}
+    actual = {TOTAL_LEVEL: total_level(levels), COMBAT_LEVEL: combat_level(levels)}
     return [RequirementResult(name, required, actual[name]) for name, required in clan_requirements().items()]
 
 
