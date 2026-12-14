@@ -20,11 +20,12 @@ def applications_url(tab: str) -> str:
 
 def format_requirements_check(runescape_name: str, results: Optional[List[RequirementResult]]) -> str:
     if results is None:
-        return (f"⚠️ Couldn't look up **{runescape_name}** on the OSRS hiscores, "
+        return (f"Couldn't look up **{runescape_name}** on the OSRS hiscores, "
                 f"so the minimum requirements need a manual check.")
-    verdict = "✅ Meets the minimum requirements" if all(r.met for r in results) \
-        else "❌ Does not meet the minimum requirements"
-    lines = [f"{'✅' if r.met else '❌'} {r.name}: {r.actual} (minimum {r.required})" for r in results]
+    verdict = "Meets the minimum requirements" if all(r.met for r in results) \
+        else "**Does not meet the minimum requirements**"
+    lines = [f"{r.name}: {r.actual} (minimum {r.required})" + ("" if r.met else " - **below minimum**")
+             for r in results]
     return "\n".join([verdict] + lines)
 
 

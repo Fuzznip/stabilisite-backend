@@ -73,8 +73,8 @@ def test_clan_notification_goes_to_application_channel(monkeypatch):
     message, kwargs = sent[0]
     assert kwargs == {"channel_id": "555", "mention_roles": ["Staff"]}
     assert "Does not meet the minimum requirements" in message
-    assert "❌ Total level: 1713 (minimum 1750)" in message
-    assert "✅ Combat level: 126 (minimum 110)" in message
+    assert "Total level: 1713 (minimum 1750) - **below minimum**" in message
+    assert "Combat level: 126 (minimum 110)\n" in message
 
 
 def test_clan_notification_falls_back_to_shared_channel(monkeypatch):
