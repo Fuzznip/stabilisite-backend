@@ -8,7 +8,7 @@ from datetime import datetime
 load_dotenv()
 
 def send_discord_dm(user_id: str, message: str) -> bool:
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -34,7 +34,7 @@ def set_discord_nickname(user_id: str, nickname: str) -> bool:
     Returns:
         True if the nickname was set successfully, False otherwise
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -65,7 +65,7 @@ def create_discord_role(role_name: str, color: str = None) -> Optional[str]:
     Returns:
         The ID of the created role on success, None on failure
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -106,7 +106,7 @@ def create_discord_text_channel(
     Returns:
         The ID of the created channel on success, None on failure
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -147,7 +147,7 @@ def send_discord_channel_message(
     A named channel that doesn't exist yet is created, visible only to `create_roles`.
     `<@id>` mentions in the message only ping the users listed in `mention_users`.
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     url = os.getenv("DISCORD_BOT_API") + "/channels/send-message"
@@ -181,7 +181,7 @@ def add_discord_channel_member(
 
     Target the channel by `channel_id`, or by `channel_name` within `category`.
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     url = os.getenv("DISCORD_BOT_API") + "/channels/add-member"
@@ -216,7 +216,7 @@ def create_discord_voice_channel(
     Returns:
         The ID of the created channel on success, None on failure
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -249,7 +249,7 @@ def get_event_category_id() -> Optional[str]:
     Returns:
         The ID of the events category if found, None otherwise
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -273,9 +273,14 @@ def get_event_category_id() -> Optional[str]:
         return None
 
 
+# Railway environments that have their own bot deployment (staging talks to the
+# staging bot in the test server). PR environments and local runs have none.
+DISCORD_SYNC_ENVIRONMENTS = ("production", "staging")
+
+
 def discord_sync_enabled() -> bool:
-    """Bot calls only happen in production; elsewhere every helper is a no-op."""
-    return os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") == "production"
+    """Bot calls only happen where a bot is deployed; elsewhere every helper is a no-op."""
+    return os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") in DISCORD_SYNC_ENVIRONMENTS
 
 
 def list_discord_channels() -> Optional[List[Dict[str, Any]]]:
