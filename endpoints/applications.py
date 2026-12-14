@@ -7,6 +7,7 @@ from flask import request
 from models.models import ClanApplications, Users, RaidTierApplication, RaidTiers, RaidTierLog, ClanRanks, RankApplications
 from models.models import DiaryApplications, DiaryTasks, ClanPointsLog, DiaryCompletionLog
 from helper.clan_points_helper import increment_clan_points, PointTag
+from helper.application_notifications import notify_clan_application, notify_application_submitted
 import json, datetime
 import logging
 
@@ -75,6 +76,7 @@ def create_application():
                 db.session.commit()
                 add_discord_role(user, "Applied")
                 remove_discord_roles(user, ["Guest", "Applicant"])
+                notify_clan_application(application)
                 return "Application status updated to pending", 200
         elif application.status == "Rejected":
             if (datetime.datetime.now(datetime.timezone.utc) - application.verdict_timestamp).days < 30:
@@ -103,7 +105,8 @@ def create_application():
     add_discord_role(user, "Applied")
     remove_discord_roles(user, ["Guest", "Applicant"])
     set_discord_nickname(user.discord_id, data.runescape_name)
-    create_discord_text_channel(channel_name=f"{data.runescape_name}-application", category="Applications", role_name_list=["Staff"], user_id_list=[data.user_id])
+    channel_id = create_discord_text_channel(channel_name=f"{data.runescape_name}-application", category="Applications", role_name_list=["Staff"], user_id_list=[data.user_id])
+    notify_clan_application(data, channel_id)
     return json.dumps(data.serialize(), cls=ModelEncoder)
 
 @app.route("/applications/<id>", methods=['GET'])
@@ -271,6 +274,7 @@ def create_application_diary():
 
         db.session.add(data)
         db.session.commit()
+        notify_application_submitted("diary", "diary", data.runescape_name, f"{data.diary_name} ({data.diary_shorthand}, {data.time_split})")
 
         return json.dumps(data.serialize(), cls=ModelEncoder), 201
     else: # If the diary is not timed, it is a one-off task
@@ -323,6 +327,7 @@ def create_application_diary():
                 data.party_ids.append(user.discord_id)
         db.session.add(data)
         db.session.commit()
+        notify_application_submitted("diary", "diary", data.runescape_name, f"{data.diary_name} ({data.diary_shorthand})")
 
         return json.dumps(data.serialize(), cls=ModelEncoder), 201
 
@@ -589,6 +594,7 @@ def create_application_raid_tier():
     data.target_raid_tier_id = raid_tier.id
     db.session.add(data)
     db.session.commit()
+    notify_application_submitted("raid tier", "raids", data.runescape_name, f"{raid_tier.tier_name} Tier {raid_tier.tier_order}")
 
     return json.dumps(data.serialize(), cls=ModelEncoder), 201
 
@@ -757,7 +763,8 @@ def create_rank_application():
     application.timestamp = datetime.datetime.now(datetime.timezone.utc)
     db.session.add(application)
     db.session.commit()
-    
+    notify_application_submitted("rank", "ranks", application.runescape_name, f"{application.desired_rank} rank")
+
     return json.dumps(application.serialize(), cls=ModelEncoder), 201
 
 @app.route("/applications/rank/<id>", methods=['GET'])
