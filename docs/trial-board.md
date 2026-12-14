@@ -6,8 +6,8 @@ Discord permissions, renders/delivers messages and reports receipts.
 
 ## Database and activation
 
-Apply migration `022_add_trial_board` (revision `d9e0f1a2b3c4`) after the existing
-`c8d9e0f1a2b3` migration. It creates seven `new_stability.trial_board_*` tables for
+Apply migration `024_add_trial_board` (revision `f1a2b3c4d5e6`) after the existing
+`e0f1a2b3c4d5` migration. It creates seven `new_stability.trial_board_*` tables for
 state/worker lease, volunteers, trials, feedback, outbox, audit and request IDs.
 Existing clan/application tables are unchanged. The state row starts paused.
 Downgrade removes only the new tables and their trial records, so back up before

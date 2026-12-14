@@ -5,10 +5,13 @@ The backend repeats staff/participant/approval checks on every operation.
 """
 from dataclasses import dataclass, asdict
 import hmac
+import logging
 import os
 import re
 from flask import Blueprint, jsonify, request
 from services.trial_board_windows import RuleError, parse_windows
+
+log = logging.getLogger(__name__)
 
 
 def ident(value, label='ID'):
@@ -238,7 +241,8 @@ def make_blueprint(service_factory, settings_factory=Settings.from_env):
             return jsonify(result=Controller(service, settings).run(payload['action'], payload['data'], payload['actor']))
         except RuleError as error:
             return jsonify(error=str(error)), 409
-        except Exception:
+        except Exception as error:
             # Never expose SQL, notes, actor payloads or keys in logs/errors.
+            log.error('Trial-board action %r failed (%s)', payload.get('action'), type(error).__name__)
             return jsonify(error='Trial backend unavailable. Check status before retrying.'), 503
     return bp

@@ -279,7 +279,7 @@ class TrialBoardTests(unittest.TestCase):
 
     def test_migration_upgrade_downgrade_round_trip(self):
         metadata.drop_all(self.engine)
-        path = Path(__file__).resolve().parents[1] / 'migrations/versions/022_add_trial_board.py'
+        path = Path(__file__).resolve().parents[1] / 'migrations/versions/024_add_trial_board.py'
         spec = importlib.util.spec_from_file_location('trial_migration', path)
         migration = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(migration)

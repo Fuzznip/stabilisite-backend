@@ -1,13 +1,13 @@
 """Backend-owned trial board tables; starts paused.
 
-Revision ID: d9e0f1a2b3c4
-Revises: c8d9e0f1a2b3
+Revision ID: f1a2b3c4d5e6
+Revises: e0f1a2b3c4d5
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = 'd9e0f1a2b3c4'
-down_revision = 'c8d9e0f1a2b3'
+revision = 'f1a2b3c4d5e6'
+down_revision = 'e0f1a2b3c4d5'
 branch_labels = None
 depends_on = None
 
