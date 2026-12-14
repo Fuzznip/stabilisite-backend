@@ -66,12 +66,17 @@ class ClanApplications(db.Model, Serializer):
     referral = db.Column(db.String)
     reason = db.Column(db.Text)
     goals = db.Column(db.Text)
-    status = db.Column(db.String, default='Pending')
+    status = db.Column(db.String, default='Pending')  # Pending, Invited, Accepted, Rejected
     verdict_reason = db.Column(db.Text)
     verdict_timestamp = db.Column(db.DateTime, default=datetime.datetime.now(datetime.timezone.utc))
     timestamp = db.Column(db.DateTime, nullable=False, default=datetime.datetime.now(datetime.timezone.utc))
-    # The applicant's private Discord channel, when the bot reported one.
-    discord_channel_id = db.Column(db.String(32))
+    # Minimum-requirements check made against the hiscores at submission.
+    # meets_requirements is NULL when the lookup failed (or predates the check).
+    meets_requirements = db.Column(db.Boolean)
+    total_level = db.Column(db.Integer)
+    combat_level = db.Column(db.Integer)
+    # The applicant's application channel in Discord.
+    discord_channel_id = db.Column(db.String)
 
     def serialize(self):
         return Serializer.serialize(self)

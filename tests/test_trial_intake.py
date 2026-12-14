@@ -71,7 +71,8 @@ def pending_application(channel=CHANNEL):
     with app.app_context():
         db.session.add(Users(discord_id=APPLICANT, runescape_name="Trialist", rank="Applied",
                              is_member=False, is_active=True, is_admin=False))
-        application = ClanApplications(user_id=APPLICANT, runescape_name="Trialist", status="Pending",
+        # Accepting needs the applicant to have been invited first.
+        application = ClanApplications(user_id=APPLICANT, runescape_name="Trialist", status="Invited",
                                        discord_channel_id=channel)
         db.session.add(application)
         db.session.commit()
@@ -116,7 +117,7 @@ def test_accepting_twice_keeps_one_trial(client):
     application = pending_application()
 
     assert client.put(f"/applications/{application}/accept").status_code == 200
-    assert client.put(f"/applications/{application}/accept").status_code == 200
+    assert client.put(f"/applications/{application}/accept").status_code == 400   # already accepted
 
     assert len(all_trials()) == 1
 

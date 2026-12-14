@@ -7,8 +7,9 @@ work. Off unless `TRIAL_BOARD_ENABLED=true`; the board starts paused.
 
 ## How a trial runs
 
-1. Staff accept a clan application on the website. That starts the trial, with
-   a deadline `TRIAL_BOARD_TRIAL_DAYS` (14) later.
+1. Staff invite the applicant, then accept the application on the website once
+   they have joined (`PUT /applications/<id>/accept`). Accepting starts the
+   trial, with a deadline `TRIAL_BOARD_TRIAL_DAYS` (14) later.
 2. Trial board members volunteer for it, on the site or with `/trial join`. Each
    one is announced in the trialist's private Discord channel ("X will be one of
    your trial board volunteers") and let into that channel.
@@ -47,14 +48,14 @@ Deadlines never close or decide anything.
 
 ## Database
 
-Migrations `024` (tables), `025` (`applications.discord_channel_id`) and `026`
-(removes scheduling, adds volunteers and activity tracking). Tables are
+Migrations `024` (tables) and `026` (removes scheduling, adds volunteers and
+activity tracking). Tables are
 `new_stability.trial_board_*`: state/worker lease, volunteers (role holders),
 trials, assignments (volunteers per trial), feedback (vouches), jobs (outbox),
 audit and requests (idempotency).
 
-Applications record the private channel the bot creates when they are submitted.
-Applications from before that have none; their trial has `channel = NULL` and the
+Applications record their Discord channel (`applications.discord_channel_id`).
+Applications from before that was recorded have none; their trial has `channel = NULL` and the
 trialist is messaged directly instead.
 
 ## Bot API

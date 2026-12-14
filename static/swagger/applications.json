@@ -192,11 +192,51 @@
         }
       }
     },
+    "/applications/{id}/invite": {
+      "put": {
+        "tags": ["applications"],
+        "summary": "Accept application and send the invitation",
+        "description": "Accepts a pending application: adds the applicant to their Discord application channel, sends them the invitation and marks the application Invited. Not allowed when the applicant is below the minimum requirements. The trial starts with /applications/{id}/accept.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "ID of the application to accept",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Applicant invited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Application"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Application is not pending, or the applicant does not meet the minimum requirements"
+          },
+          "404": {
+            "description": "Application not found"
+          },
+          "502": {
+            "description": "The invitation could not be sent in Discord; the application is unchanged"
+          }
+        }
+      }
+    },
     "/applications/{id}/accept": {
       "put": {
         "tags": ["applications"],
-        "summary": "Accept application",
-        "description": "Accepts an application and updates user status",
+        "summary": "Start the applicant's trial",
+        "description": "Starts the trial of an applicant who has been invited (see /applications/{id}/invite): marks the application Accepted and makes the user a Trialist member.",
         "parameters": [
           {
             "name": "id",
@@ -212,6 +252,9 @@
         "responses": {
           "200": {
             "description": "Application accepted successfully"
+          },
+          "400": {
+            "description": "Applicant has not been sent the invitation yet"
           },
           "404": {
             "description": "Application not found"
@@ -668,7 +711,8 @@
           },
           "status": {
             "type": "string",
-            "enum": ["Pending", "Accepted", "Rejected"],
+            "enum": ["Pending", "Invited", "Accepted", "Rejected"],
+            "description": "Invited: accepted by staff and sent the invitation. Accepted: trial started.",
             "example": "Accepted"
           },
           "verdict_reason": {
@@ -685,6 +729,28 @@
             "type": "string",
             "format": "date-time",
             "example": "Fri, 28 Mar 2025 11:22:00 GMT"
+          },
+          "meets_requirements": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Result of the minimum-requirements check against the hiscores at submission; null if the lookup failed",
+            "example": true
+          },
+          "total_level": {
+            "type": "integer",
+            "nullable": true,
+            "example": 1893
+          },
+          "combat_level": {
+            "type": "integer",
+            "nullable": true,
+            "example": 118
+          },
+          "discord_channel_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "The applicant's application channel in Discord",
+            "example": "1257445336234987640"
           }
         }
       },
