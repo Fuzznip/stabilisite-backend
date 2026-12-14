@@ -131,6 +131,76 @@ def create_discord_text_channel(
         logging.error(f"Failed to create Discord text channel: {str(e)}")
         return None
 
+def send_discord_channel_message(
+    message: str,
+    channel_id: Optional[str] = None,
+    channel_name: Optional[str] = None,
+    category: Optional[str] = None,
+    mention_roles: List[str] = None,
+    create_roles: List[str] = None,
+    mention_users: List[str] = None
+) -> bool:
+    """
+    Posts a message in a Discord channel, pinging the given roles.
+
+    Target the channel by `channel_id`, or by `channel_name` within `category`.
+    A named channel that doesn't exist yet is created, visible only to `create_roles`.
+    `<@id>` mentions in the message only ping the users listed in `mention_users`.
+    """
+    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+        return False
+
+    url = os.getenv("DISCORD_BOT_API") + "/channels/send-message"
+    json_data = {
+        "message": message,
+        "channel_id": channel_id,
+        "channel_name": channel_name,
+        "category_name": category,
+        "mention_roles": mention_roles or [],
+        "create_roles": create_roles or [],
+        "mention_users": mention_users or [],
+        "token": os.getenv("DISCORD_BOT_API_TOKEN")
+    }
+
+    try:
+        response = requests.post(url, json=json_data, timeout=10)
+        response.raise_for_status()
+        return True
+    except requests.exceptions.RequestException as e:
+        logging.error(f"Failed to send Discord channel message: {str(e)}")
+        return False
+
+def add_discord_channel_member(
+    user_id: str,
+    channel_id: Optional[str] = None,
+    channel_name: Optional[str] = None,
+    category: Optional[str] = None
+) -> bool:
+    """
+    Lets a server member view and post in a private text channel.
+
+    Target the channel by `channel_id`, or by `channel_name` within `category`.
+    """
+    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+        return False
+
+    url = os.getenv("DISCORD_BOT_API") + "/channels/add-member"
+    json_data = {
+        "user_id": user_id,
+        "channel_id": channel_id,
+        "channel_name": channel_name,
+        "category_name": category,
+        "token": os.getenv("DISCORD_BOT_API_TOKEN")
+    }
+
+    try:
+        response = requests.post(url, json=json_data, timeout=10)
+        response.raise_for_status()
+        return True
+    except requests.exceptions.RequestException as e:
+        logging.error(f"Failed to add Discord channel member: {str(e)}")
+        return False
+
 def create_discord_voice_channel(
     channel_name: str, 
     team_role_id: str
