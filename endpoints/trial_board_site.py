@@ -1,15 +1,16 @@
-"""Website view of the trial board.
+"""Website view of the trial board, for board members and staff.
+
+Trialists do everything in their Discord channel; the site is where board
+members pick up trials and leave vouches, and where staff record outcomes.
 
 The website server tells us who is signed in (`user_id`, a Discord ID), exactly
 as it does for every other endpoint. What that person may do is decided here:
-staff are site admins, board members are whoever the Discord role sync has
-approved, and applicants are the participants of their own trial. Every action
-then runs through the same Controller the Discord bot uses, so both front ends
-share one set of rules.
+staff are site admins and board members are whoever the Discord role sync has
+approved. Every action then runs through the same Controller the Discord bot
+uses, so both front ends share one set of rules.
 
 Discord IDs are returned as strings: they do not fit in a JavaScript number.
 """
-import json
 import logging
 import os
 
@@ -18,20 +19,15 @@ from flask import jsonify, request
 
 from app import app, db
 from models.models import Users
-from models.trial_board import feedback as F, jobs as J, trials as T, volunteers as V
-from services.trial_board import TrialBoard
-from services.trial_board_api import Controller, Settings
-from services.trial_board_windows import RuleError
+from models.trial_board import jobs as J, trials as T, volunteers as V
+from services.trial_board import RuleError
+from services.trial_board_api import Controller, Settings, build_board
 
 log = logging.getLogger(__name__)
 
 # What a signed-in website user may ask for. Transport and delivery-recovery
 # actions stay with the bot.
-SITE_ACTIONS = {
-    'availability', 'away', 'applicant_availability', 'propose', 'confirm', 'reopen',
-    'feedback', 'log', 'close', 'pause', 'resume', 'capacity',
-}
-OPEN = sa.not_(T.c.status.in_(['closed', 'cancelled']))
+SITE_ACTIONS = {'join', 'leave', 'vouch', 'close', 'pause', 'resume'}
 
 
 class Viewer:
@@ -39,15 +35,15 @@ class Viewer:
 
     def __init__(self, user_id):
         self.settings = Settings.from_env()
-        self.board = TrialBoard(db.engine, shared_pool=self.settings.shared_pool)
+        self.board = build_board(db.engine, self.settings)
         try:
             self.id = int(user_id)
         except (TypeError, ValueError):
             raise RuleError('Sign in to use the trial board.')
         account = Users.query.filter_by(discord_id=str(self.id)).first()
         self.is_staff = bool(account and account.is_admin)
-        self.volunteer = self.board.volunteer(self.id)
-        self.is_volunteer = bool(self.volunteer and self.volunteer['approved'])
+        member = self.board.volunteer(self.id)
+        self.is_volunteer = bool(member and member['approved'])
         roles = []
         if self.is_staff:
             roles.append(self.settings.staff_role_ids[0])
@@ -60,19 +56,12 @@ class Viewer:
 
 
 def present_trial(trial):
-    out = dict(trial)
-    for key in ('applicant', 'owner', 'channel', 'card'):
-        out[key] = str(out[key]) if out.get(key) is not None else None
-    out['windows'] = json.loads(out['windows'])
+    out = {key: trial[key] for key in ('id', 'status', 'created', 'deadline', 'revision', 'outcome', 'last_activity')}
+    out['applicant'] = str(trial['applicant'])
+    out['has_channel'] = trial['channel'] is not None
+    out['volunteers'] = [str(u) for u in trial['volunteers']]
+    out['vouches'] = [str(u) for u in trial['vouches']]
     return out
-
-
-def present_volunteer(row, load=0):
-    return {
-        'user': str(row['user_id']), 'approved': row['approved'], 'active': row['active'],
-        'capacity': row['capacity'], 'board': row['board'], 'zone': row['zone'],
-        'windows': json.loads(row['windows']), 'load': load,
-    }
 
 
 def people(ids):
@@ -82,6 +71,10 @@ def people(ids):
         return {}
     rows = Users.query.filter(Users.discord_id.in_(wanted)).all()
     return {u.discord_id: {'name': u.runescape_name, 'rank': u.rank} for u in rows}
+
+
+def trial_people(trials):
+    return [i for t in trials for i in [t['applicant'], *t['volunteers'], *t['vouches']]]
 
 
 def guarded(handler):
@@ -94,7 +87,7 @@ def guarded(handler):
         except RuleError as error:
             return jsonify(error=str(error)), 409
         except Exception as error:
-            # Feedback notes and applicant details must not reach the logs.
+            # Vouch notes and trialist details must not reach the logs.
             log.error('Trial board site request failed (%s)', type(error).__name__)
             return jsonify(error='The trial board is unavailable. Try again shortly.'), 503
     wrapper.__name__ = handler.__name__
@@ -106,42 +99,39 @@ def guarded(handler):
 def trial_board_overview():
     viewer = Viewer(request.args.get('user_id'))
     board = viewer.board
-    # Expiry, matching and reminders advance here as well as on the bot's poll,
-    # so the board keeps moving when someone is looking at it.
-    board.tick(viewer.settings.offer_limit)
+    # Reminders come due here as well as on the bot's poll, so the board keeps
+    # moving when someone is looking at it.
+    board.tick()
+    queue, staff = [], None
+    if viewer.is_staff or viewer.is_volunteer:
+        queue = board.list()
     with db.engine.connect() as c:
-        mine = [dict(r) for r in c.execute(
-            sa.select(T).where(T.c.applicant == viewer.id).order_by(T.c.id.desc()).limit(5)).mappings()]
-        queue, staff = [], None
-        if viewer.is_staff or viewer.is_volunteer:
-            queue = [dict(r) for r in c.execute(sa.select(T).where(OPEN).order_by(T.c.deadline)).mappings()]
-        loads = dict(c.execute(
-            sa.select(T.c.owner, sa.func.count()).where(T.c.status.in_(['proposed', 'booked', 'review']))
-            .group_by(T.c.owner)).all())
+        mine = [board.get(i) for i in c.execute(
+            sa.select(T.c.id).where(T.c.applicant == viewer.id).order_by(T.c.id.desc()).limit(3)).scalars().all()]
         if viewer.is_staff:
+            closed = [board.get(i) for i in c.execute(
+                sa.select(T.c.id).where(T.c.status == 'closed').order_by(T.c.id.desc()).limit(20)).scalars().all()]
+            members = [str(u) for u in c.execute(
+                sa.select(V.c.user_id).where(V.c.approved).order_by(V.c.user_id)).scalars()]
             staff = {
-                'volunteers': [present_volunteer(dict(r), loads.get(r['user_id'], 0)) for r in c.execute(
-                    sa.select(V).where(V.c.approved).order_by(V.c.user_id)).mappings()],
-                'closed': [present_trial(dict(r)) for r in c.execute(
-                    sa.select(T).where(sa.not_(OPEN)).order_by(T.c.id.desc()).limit(20)).mappings()],
+                'members': members,
+                'closed': [present_trial(t) for t in closed],
                 'issues': [dict(r) for r in c.execute(
                     sa.select(J.c.id, J.c.trial, J.c.kind, J.c.status)
                     .where(J.c.status.in_(['uncertain', 'failed'])).order_by(J.c.id)).mappings()],
                 'queued_messages': c.execute(
                     sa.select(sa.func.count()).select_from(J).where(J.c.status == 'pending')).scalar_one(),
             }
-    for trial in queue:
-        trial['can_pick'] = bool(viewer.is_volunteer and trial['status'] == 'open'
-                                 and board.available_slots(trial['id'], viewer.id))
-    ids = [t[k] for t in mine + queue for k in ('applicant', 'owner')]
+    ids = trial_people(mine + queue)
     if staff:
-        ids += [v['user'] for v in staff['volunteers']]
-        ids += [t[k] for t in staff['closed'] for k in ('applicant', 'owner')]
+        ids += staff['members'] + trial_people(closed)
+    settings = viewer.settings
     return jsonify(
-        paused=board.paused(), is_staff=viewer.is_staff, is_volunteer=viewer.is_volunteer,
-        volunteer=present_volunteer(viewer.volunteer, loads.get(viewer.id, 0)) if viewer.is_volunteer else None,
+        paused=board.paused(), is_staff=viewer.is_staff, is_volunteer=viewer.is_volunteer, me=str(viewer.id),
         my_trials=[present_trial(t) for t in mine], queue=[present_trial(t) for t in queue],
-        staff=staff, people=people(ids), now=board.now(), trial_days=viewer.settings.trial_days)
+        staff=staff, people=people(ids), now=board.now(),
+        days={'trial': settings.trial_days, 'quiet': settings.quiet_days,
+              'vouch': settings.vouch_days, 'closing': settings.closing_days})
 
 
 @app.route('/trial-board/site/trials/<int:number>', methods=['GET'])
@@ -149,20 +139,15 @@ def trial_board_overview():
 def trial_board_trial(number):
     viewer = Viewer(request.args.get('user_id'))
     trial = viewer.run('get', {'number': number})  # enforces who may see it
-    slots, notes = [], []
-    if viewer.is_volunteer and trial['status'] == 'open':
-        slots = viewer.board.available_slots(number, viewer.id)
+    notes = []
     if viewer.is_staff:
-        with db.engine.connect() as c:
-            notes = [{'author': str(r['author']), 'recommendation': r['recommendation'],
-                      'notes': r['notes'], 'created': r['created']}
-                     for r in c.execute(sa.select(F).where(F.c.trial == number).order_by(F.c.id)).mappings()]
-    ids = [trial['applicant'], trial['owner']] + [n['author'] for n in notes]
+        notes = [{'author': str(r['author']), 'recommendation': r['recommendation'],
+                  'notes': r['notes'], 'created': r['created']} for r in viewer.board.vouches(number)]
     return jsonify(
-        trial=present_trial(trial), slots=slots, feedback=notes, people=people(ids),
-        paused=viewer.board.paused(), now=viewer.board.now(),
+        trial=present_trial(trial), vouches=notes, people=people(trial_people([trial])),
+        paused=viewer.board.paused(), now=viewer.board.now(), me=str(viewer.id),
         viewer={'is_staff': viewer.is_staff, 'is_volunteer': viewer.is_volunteer,
-                'is_applicant': viewer.id == trial['applicant'], 'is_owner': viewer.id == trial['owner']})
+                'is_applicant': viewer.id == trial['applicant']})
 
 
 @app.route('/trial-board/site/actions', methods=['POST'])
@@ -173,10 +158,5 @@ def trial_board_site_action():
     if action not in SITE_ACTIONS or not isinstance(data, dict):
         return jsonify(error='Unknown trial board action.'), 400
     viewer = Viewer(body.get('user_id'))
-    if 'user' in data:
-        try:
-            data['user'] = int(data['user'])
-        except (TypeError, ValueError):
-            raise RuleError('Choose a board member.')
     result = viewer.run(action, data)
-    return jsonify(result=present_trial(result) if isinstance(result, dict) and 'applicant' in result else result)
+    return jsonify(result=present_trial(result) if isinstance(result, dict) else None)

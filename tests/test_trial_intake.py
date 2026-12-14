@@ -54,7 +54,8 @@ def clean(monkeypatch):
         with db.engine.begin() as c:
             c.execute(sa.text("TRUNCATE new_stability.trial_board_state, new_stability.trial_board_jobs, "
                               "new_stability.trial_board_requests, new_stability.trial_board_audit, "
-                              "new_stability.trial_board_feedback, new_stability.trial_board_trials "
+                              "new_stability.trial_board_feedback, new_stability.trial_board_assignments, "
+                              "new_stability.trial_board_trials "
                               "RESTART IDENTITY CASCADE"))
         ClanApplications.query.delete()
         Users.query.filter_by(discord_id=APPLICANT).delete()
@@ -92,14 +93,14 @@ def test_accept_starts_a_two_week_trial_in_the_application_channel(client):
     [trial] = all_trials()
     assert trial["applicant"] == int(APPLICANT)
     assert trial["channel"] == int(CHANNEL)
-    assert trial["status"] == "availability"
+    assert trial["status"] == "open"
     assert before + 14 * 86400 <= trial["deadline"] <= int(time.time()) + 14 * 86400
     with app.app_context():
         assert Users.query.filter_by(discord_id=APPLICANT).first().rank == "Trialist"
         with db.engine.connect() as c:
             kinds = sorted(c.execute(sa.select(jobs.c.kind)).scalars())
     # Queued while the board is still paused; nothing is sent until staff resume it.
-    assert kinds == ["application", "card"]
+    assert kinds == ["card", "welcome"]
 
 
 def test_accept_without_a_known_channel_still_starts_a_trial(client):
