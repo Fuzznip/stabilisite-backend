@@ -74,7 +74,7 @@ Deadlines never close or decide anything.
 
 Migrations `024` (tables), `026` (removes scheduling, adds volunteers and
 activity tracking), `027` (the board runs by default; the bot's reported
-problem is stored) and `028` (`trial_board_config`, the settings row). Tables are
+problem is stored) and `029` (`trial_board_config`, the settings row). Tables are
 `new_stability.trial_board_*`: state/worker lease, volunteers (role holders),
 trials, assignments (volunteers per trial), feedback (vouches), jobs (outbox),
 audit and requests (idempotency).

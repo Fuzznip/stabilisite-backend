@@ -5,16 +5,16 @@ variables on the backend plus a TOML file on the bot that had to match. They
 now live in one row here, which both read. The row is filled in from those
 variables the first time it is needed, so nothing has to be re-entered.
 
-Revision ID: d5e6f7a8b9c0
-Revises: c4d5e6f7a8b9
+Revision ID: e6f7a8b9c0d1
+Revises: d5e6f7a8b9c0
 Create Date: 2026-12-14
 
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = 'd5e6f7a8b9c0'
-down_revision = 'c4d5e6f7a8b9'
+revision = 'e6f7a8b9c0d1'
+down_revision = 'd5e6f7a8b9c0'
 branch_labels = None
 depends_on = None
 
