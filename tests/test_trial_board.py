@@ -551,7 +551,7 @@ class TrialBoardTests(unittest.TestCase):
             spec.loader.exec_module(module)
             return module
         created, simplified = load('024_add_trial_board.py'), load('026_simplify_trial_board.py')
-        running, settings = load('027_trial_board_runs_by_default.py'), load('028_trial_board_settings.py')
+        running, settings = load('027_trial_board_runs_by_default.py'), load('029_trial_board_settings.py')
         # Alembic's column operations ignore the schema translation these tests
         # isolate themselves with, so point those migrations at the test schema.
         simplified.SCHEMA = running.SCHEMA = settings.SCHEMA = self.schema
