@@ -347,6 +347,29 @@ class TrialBoardTests(unittest.TestCase):
         with self.assertRaises(RuleError):
             self.s.vouch(t['id'], 10, 'recommend', 'A second opinion from me.')
 
+    def test_board_member_edits_their_own_vouch_and_staff_see_the_new_version(self):
+        self.ready()
+        t = self.trial()
+        self.assertEqual(self.call('edit_vouch', self.voucher, number=t['id'], recommendation='concern',
+                                   notes='Nothing to edit yet.').status_code, 409)
+        self.s.vouch(t['id'], 10, 'recommend', 'Did a quick raid together.')
+        # Not yet posted: staff will read the edited version when it goes out; no second message.
+        self.result('edit_vouch', self.voucher, number=t['id'], recommendation='more_time', notes='Quiet on second look.')
+        self.assertEqual([d for k, d in self.jobs(t['id']) if k == 'vouch'], [{'feedback': 1}])
+        self.assertEqual(self.drain().count('vouch'), 1)
+        # Already posted: staff get the updated vouch.
+        self.result('edit_vouch', self.voucher, number=t['id'], recommendation='concern', notes='Left mid-raid twice.')
+        self.assertEqual([d for k, d in self.jobs(t['id']) if k == 'vouch'][-1], {'feedback': 1, 'edited': True})
+        self.assertEqual([(v['recommendation'], v['notes']) for v in self.s.vouches(t['id'])],
+                         [('concern', 'Left mid-raid twice.')])
+        self.assertEqual(self.call('edit_vouch', self.other, number=t['id'], recommendation='concern',
+                                   notes='Not my vouch to edit.').status_code, 409)
+        self.assertEqual(self.call('edit_vouch', self.voucher, number=t['id'], recommendation='great',
+                                   notes='x').status_code, 409)
+        self.s.close(t['id'], 99, 'withdrawn')
+        self.assertEqual(self.call('edit_vouch', self.voucher, number=t['id'], recommendation='recommend',
+                                   notes='Too late now.').status_code, 409)
+
     def test_only_board_members_act_and_never_on_their_own_trial(self):
         self.ready()
         t = self.trial(1)

@@ -281,13 +281,15 @@ class Controller:
             if not staff:
                 require_board()
             return self.s.list()[:100]
-        if action in ('join', 'leave', 'vouch'):
+        if action in ('join', 'leave', 'vouch', 'edit_vouch'):
             require_board()
             trial = target()
             if action == 'join':
                 return self.s.join(trial, user)
             if action == 'leave':
                 return self.s.leave(trial, user)
+            if action == 'edit_vouch':
+                return self.s.edit_vouch(trial, user, data.get('recommendation'), data.get('notes'))
             return self.s.vouch(trial, user, data.get('recommendation'), data.get('notes'))
         if action == 'get':
             t = self.s.get(target())
