@@ -154,6 +154,25 @@ class ApplicationStaffPing(db.Model):
     queued_at = db.Column(db.DateTime(timezone=True), nullable=False,
                           default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
+class ClanDeparture(db.Model):
+    """A clan member who left the Discord server. They are removed from the clan
+    here when the row is created; it stays pending until staff confirm they have
+    also removed the player from the clan in-game."""
+    __tablename__ = 'clan_departures'
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    discord_id = db.Column(db.String, nullable=False)
+    # Copied at the time they left, so the notification still reads right after a rename.
+    runescape_name = db.Column(db.String, nullable=False)
+    alt_names = db.Column(ARRAY(db.String), nullable=False, default=list)
+    previous_rank = db.Column(db.String)
+    left_at = db.Column(db.DateTime(timezone=True), nullable=False,
+                        default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    # The staff notification the bot posted; null until it has been posted.
+    discord_message_id = db.Column(db.String)
+    # Discord ID of the staff member who confirmed the in-game removal; null while pending.
+    actioned_by = db.Column(db.String)
+    actioned_at = db.Column(db.DateTime(timezone=True))
+
 class TierApplications(db.Model, Serializer):
     __tablename__ = 'tier_applications'
     id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
