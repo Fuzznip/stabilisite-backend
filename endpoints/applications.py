@@ -173,6 +173,7 @@ def create_application():
             db.session.commit()
 
     notify_clan_application(application, results)
+    db.session.commit()  # the staff ping's message ID
     if below_requirements:
         send_below_requirements_message(application)
     return _clan_application_json(application)

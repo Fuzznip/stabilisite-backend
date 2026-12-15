@@ -4,8 +4,8 @@ clan_accounts holds every account that is or was in the clan, keyed on the
 Wise Old Man player id; clan_roster_events records joins, leaves, name changes
 and alt-rank changes so staff can be told about them.
 
-Revision ID: f7a8b9c0d1e2
-Revises: e6f7a8b9c0d1
+Revision ID: b9c0d1e2f3a4
+Revises: a8b9c0d1e2f3
 Create Date: 2026-12-14
 
 """
@@ -13,8 +13,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision = 'f7a8b9c0d1e2'
-down_revision = 'e6f7a8b9c0d1'
+revision = 'b9c0d1e2f3a4'
+down_revision = 'a8b9c0d1e2f3'
 branch_labels = None
 depends_on = None
 
