@@ -104,7 +104,7 @@ approved trialist is promoted.
 
 Migrations `024` (tables), `026` (removes scheduling, adds volunteers and
 activity tracking), `027` (the board runs by default; the bot's reported
-problem is stored), `029` (`trial_board_config`, the settings row) and `030`
+problem is stored), `029` (`trial_board_config`, the settings row) and `033`
 (verdict columns on trials: `reason`, `closed_at`, `membership`, `archive_at`). Tables are
 `new_stability.trial_board_*`: state/worker lease, volunteers (role holders),
 trials, assignments (volunteers per trial), feedback (vouches), jobs (outbox),

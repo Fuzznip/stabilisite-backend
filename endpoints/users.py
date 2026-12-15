@@ -1,6 +1,6 @@
 from app import app, db
 from helper.helpers import ModelEncoder
-from helper.set_discord_role import add_discord_role, remove_discord_roles
+from services.clan_membership import remove_from_clan
 from flask import request
 from sqlalchemy import or_
 from models.models import Users, Splits, ClanPointsLog
@@ -9,8 +9,6 @@ from models.models import EventTeamMemberMappings, EventTeams
 import json
 import logging
 from datetime import datetime, timezone
-from helper.clan_points_helper import increment_clan_points, PointTag
-from helper.membership import remove_from_clan
 
 @app.route("/users", methods=['GET'])
 def get_users():
@@ -245,8 +243,7 @@ def remove_user_from_clan(id):
         return "User is not a member of the clan", 400
     
     remove_from_clan(user)
-    db.session.commit()
-    
+
     return json.dumps(user.serialize(), cls=ModelEncoder)
 
 @app.route("/users/<id>/add_alt", methods=['POST'])

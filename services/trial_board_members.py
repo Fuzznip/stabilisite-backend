@@ -5,7 +5,7 @@ applications. Each change is idempotent, so the board can safely call it again
 after a failure. Needs the Flask app context.
 """
 from app import db
-from helper.membership import FULL_MEMBER_RANK, TRIALIST_RANK, promote_trialist, remove_from_clan
+from services.clan_membership import FULL_MEMBER_RANK, TRIALIST_RANK, promote_trialist, remove_from_clan
 from models.models import ClanApplications, Users
 
 

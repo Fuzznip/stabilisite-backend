@@ -41,6 +41,36 @@ REJECTED = (
 )
 
 
+# The application form's questions, posted with the applicant's answers in their
+# application channel: (application field, question). Keep in step with the site's form.
+APPLICATION_QUESTIONS = (
+    ("runescape_name", "What is your OSRS username?"),
+    ("referral", "How did you hear about us?"),
+    ("reason", "Why do you want to join?"),
+    ("goals", "What are your in-game goals?"),
+)
+# Discord caps a message at 2000 characters.
+MESSAGE_LIMIT = 1900
+
+
+def application_answers(application) -> list:
+    """The applicant's answers to the form, as one or more messages that each fit in Discord."""
+    blocks = [f"Application from **{application.runescape_name}** (<@{application.user_id}>)"]
+    for field, question in APPLICATION_QUESTIONS:
+        answer = (getattr(application, field, None) or "").strip() or "No answer"
+        block = f"**{question}**\n{answer}"
+        # An answer too long for one message is cut into pieces.
+        blocks += [block[i:i + MESSAGE_LIMIT] for i in range(0, len(block), MESSAGE_LIMIT)]
+
+    messages, current = [], ""
+    for block in blocks:
+        if current and len(current) + len(block) + 2 > MESSAGE_LIMIT:
+            messages.append(current)
+            current = ""
+        current = f"{current}\n\n{block}" if current else block
+    return messages + [current]
+
+
 def invitation(user_id: str) -> str:
     return INVITATION.format(mention=f"<@{user_id}>", vouch_channel=TRIAL_VOUCH_CHANNEL_ID)
 

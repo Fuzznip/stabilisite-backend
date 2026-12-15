@@ -1,9 +1,8 @@
 """Removing a member from the clan: membership, rank, time points and Discord roles."""
 import pytest
 from app import app, db
-from endpoints import users as endpoints  # noqa: F401  (registers the route)
-from helper import membership
 from models.models import Users
+from services import clan_membership as endpoints
 
 MEMBER = "444555666"
 
@@ -23,8 +22,8 @@ def client():
 def roles(monkeypatch):
     """Records the Discord role changes the endpoint asks for."""
     calls = {"added": [], "removed": []}
-    monkeypatch.setattr(membership, "add_discord_role", lambda user, role: calls["added"].append(role))
-    monkeypatch.setattr(membership, "remove_discord_roles", lambda user, removed: calls["removed"].extend(removed))
+    monkeypatch.setattr(endpoints, "add_discord_role", lambda user, role: calls["added"].append(role))
+    monkeypatch.setattr(endpoints, "remove_discord_roles", lambda user, removed: calls["removed"].extend(removed))
     return calls
 
 
