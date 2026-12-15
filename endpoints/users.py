@@ -244,10 +244,12 @@ def remove_user_from_clan(id):
         return "User is not a member of the clan", 400
     
     # Remove the user from the clan
+    old_rank = user.rank
     user.is_member = False
     user.rank = "Guest"
     add_discord_role(user, "Guest")
-    remove_discord_roles(user, ["Member", user.rank])
+    # The rank they held, not the Guest rank just set (which would undo the line above).
+    remove_discord_roles(user, ["Member"] + ([old_rank] if old_rank and old_rank != "Guest" else []))
     time_points = user.time_points
     increment_clan_points(
         user_id=user.discord_id,
