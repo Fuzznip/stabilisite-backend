@@ -251,16 +251,20 @@ class TrialBoard:
             self.audit(c, user, 'leave', trial)
             return t
 
-    def vouch(self, trial, user, recommendation, notes):
-        """A board member's private note to staff. Vouching also counts them as a volunteer."""
+    @staticmethod
+    def _check_vouch(recommendation, notes):
         if recommendation not in ('recommend', 'more_time', 'concern') or not isinstance(notes, str) or not 5 <= len(notes.strip()) <= 1800:
             raise RuleError('Choose recommend/more_time/concern and write 5–1800 characters.')
+
+    def vouch(self, trial, user, recommendation, notes):
+        """A board member's private note to staff. Vouching also counts them as a volunteer."""
+        self._check_vouch(recommendation, notes)
         with self.tx() as c:
             self.require_running(c)
             t = self._open(c, trial)
             self._board_member(c, t, user)
             if user in t['vouches']:
-                raise RuleError('You already vouched on this trial. Ask staff if a correction is needed.')
+                raise RuleError('You already vouched on this trial. Edit it on the website instead.')
             if user not in t['volunteers']:
                 # They played together without announcing it first; no channel message needed.
                 c.execute(S.insert().values(trial=trial, user_id=user, created=self.now()))
@@ -269,6 +273,26 @@ class TrialBoard:
             t = self.changed(c, trial)
             self.enqueue(c, t, 'vouch', {'feedback': ident}, str(ident), once=True)
             self.audit(c, user, 'vouch', trial)
+            return t
+
+    def edit_vouch(self, trial, user, recommendation, notes):
+        """A board member changes their own vouch while the trial is open. Staff are shown
+        the new version, unless the original has not been posted yet (it is read at send time)."""
+        self._check_vouch(recommendation, notes)
+        with self.tx() as c:
+            self.require_running(c)
+            t = self._open(c, trial)
+            self._board_member(c, t, user)
+            ident = c.execute(sa.select(F.c.id).where(F.c.trial == trial, F.c.author == user)).scalar()
+            if ident is None:
+                raise RuleError('You have not vouched on this trial yet.')
+            c.execute(F.update().where(F.c.id == ident).values(recommendation=recommendation, notes=notes.strip()))
+            t = self.changed(c, trial)
+            waiting = c.execute(sa.select(J.c.data).where(
+                J.c.trial == trial, J.c.kind == 'vouch', J.c.status == 'pending')).scalars()
+            if not any(json.loads(data)['feedback'] == ident for data in waiting):
+                self.enqueue(c, t, 'vouch', {'feedback': ident, 'edited': True}, f"{ident}:{t['revision']}", once=True)
+            self.audit(c, user, 'edit_vouch', trial)
             return t
 
     def vouches(self, trial, author=None):
