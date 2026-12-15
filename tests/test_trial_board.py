@@ -28,6 +28,28 @@ def database_url():
     return url
 
 
+class FakeMembers:
+    """Stands in for services.trial_board_members.ClanMembers."""
+
+    def __init__(self, promotes=True):
+        self.calls, self.promotes, self.broken = [], promotes, False
+
+    def _record(self, name, ident, result=True):
+        if self.broken:
+            raise RuntimeError('Discord is down')
+        self.calls.append((name, ident))
+        return result
+
+    def remove(self, user):
+        return self._record('remove', user)
+
+    def promote(self, user):
+        return self._record('promote', user, self.promotes)
+
+    def channel_closed(self, channel):
+        return self._record('channel_closed', channel)
+
+
 class TrialBoardTests(unittest.TestCase):
     def setUp(self):
         self.schema = 'trial_test_' + uuid.uuid4().hex
@@ -109,6 +131,148 @@ class TrialBoardTests(unittest.TestCase):
         closed = self.result('close', self.staff, number=t['id'], outcome='accepted')
         self.assertEqual((closed['status'], closed['outcome']), ('closed', 'accepted'))
         self.assertFalse(any('users' in name and 'trial_board' not in name for name in metadata.tables))
+
+    # ---- verdicts
+
+    def with_members(self, promotes=True):
+        """Swap in a board whose rank changes are recorded instead of made."""
+        self.members = FakeMembers(promotes)
+        self.s = TrialBoard(self.engine, clock=lambda: self.now, members=self.members)
+        return self.members
+
+    def staff_events(self, trial):
+        return [data['event'] for kind, data in self.jobs(trial) if kind == 'staff']
+
+    def test_failed_trial_tells_them_why_removes_them_and_closes_the_channel_a_day_later(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        # The trialist is shown the reason, so there has to be one.
+        self.assertEqual(self.call('close', self.staff, number=t['id'], outcome='declined').status_code, 409)
+        self.assertEqual(self.call('close', self.staff, number=t['id'], outcome='declined', reason=' no ').status_code, 409)
+        closed = self.result('close', self.staff, number=t['id'], outcome='declined', reason='Did not turn up to either raid.')
+        self.assertEqual((closed['status'], closed['outcome'], closed['reason']),
+                         ('closed', 'declined', 'Did not turn up to either raid.'))
+        self.assertEqual(members.calls, [('remove', 1)])            # out of the clan straight away
+        self.assertEqual((closed['membership'], closed['archive_at']), (None, self.now + DAY))
+        self.assertEqual(self.drain(), ['card', 'verdict', 'staff'])
+        self.now += DAY - 60
+        self.s.tick()
+        self.assertEqual(self.drain(), [])                           # still open for closing words
+        self.now += 60
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(self.drain(), ['archive'])                  # once, however often the clock ticks
+        self.assertEqual(members.calls, [('remove', 1), ('channel_closed', 151)])
+        self.now += 5 * DAY
+        self.s.tick()
+        self.assertEqual((self.drain(), len(members.calls)), ([], 2))
+
+    def test_approved_trial_promotes_at_the_deadline_then_closes_the_channel_a_day_later(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        self.now += 6 * DAY
+        closed = self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual((closed['membership'], closed['archive_at']), ('promote', None))
+        self.assertEqual(self.drain(), ['card', 'verdict', 'staff'])
+        self.now += 8 * DAY - 60
+        self.s.tick()
+        self.assertEqual((members.calls, self.drain()), ([], []))    # not until the trial period ends
+        self.now += 60
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertEqual(self.staff_events(t['id']), ['closed', 'promoted'])   # staff set the in-game rank
+        self.assertEqual(self.drain(), ['promoted', 'staff'])
+        self.assertEqual(self.s.get(t['id'])['archive_at'], self.now + DAY)
+        self.now += DAY
+        self.s.tick()
+        self.assertEqual(self.drain(), ['archive'])
+        self.assertEqual(members.calls[-1], ('channel_closed', 151))
+
+    def test_approval_after_the_deadline_promotes_at_once(self):
+        members = self.with_members()
+        t = self.trial()
+        self.now += 15 * DAY
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertEqual(self.s.get(t['id'])['archive_at'], self.now + DAY)
+
+    def test_approved_trialist_who_left_is_not_promoted_and_staff_are_told(self):
+        members = self.with_members(promotes=False)
+        t = self.trial()
+        self.now += 15 * DAY
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertEqual(self.staff_events(t['id'])[-2:], ['closed', 'not_promoted'])
+        self.assertNotIn('promoted', [kind for kind, _ in self.jobs(t['id'])])
+        self.assertEqual(self.s.get(t['id'])['archive_at'], self.now + DAY)
+
+    def test_a_rank_change_that_fails_is_tried_again(self):
+        members = self.with_members()
+        members.broken = True
+        t = self.trial()
+        self.result('close', self.staff, number=t['id'], outcome='declined', reason='Left the clan chat.')
+        self.assertEqual(self.s.get(t['id'])['membership'], 'remove')
+        members.broken = False
+        self.s.tick()
+        self.assertEqual((members.calls, self.s.get(t['id'])['membership']), ([('remove', 1)], None))
+
+    def test_withdrawn_trial_is_only_recorded(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        closed = self.result('close', self.staff, number=t['id'], outcome='withdrawn')
+        self.assertEqual((closed['membership'], closed['archive_at'], closed['reason']), (None, None, None))
+        self.now += 30 * DAY
+        self.s.tick()
+        self.assertEqual((self.drain(), members.calls), (['card', 'staff'], []))
+
+    def test_trial_without_a_channel_has_nothing_to_archive(self):
+        members = self.with_members()
+        t = self.s.create(1, None, 14, 99)
+        self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+        self.now += 2 * DAY
+        self.s.tick()
+        self.assertNotIn('archive', self.drain())
+        self.assertEqual(members.calls, [('remove', 1)])
+
+    def test_transcript_receipt_may_name_any_channel_but_the_one_being_deleted(self):
+        self.with_members()
+        t = self.trial()
+        self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+        self.now += DAY
+        while context := self.result('dispatch', worker='one'):
+            job = context['job']
+            ack = dict(worker='one', delivery=job['id'], claim_token=job['claim_token'], status='sent', message=7000 + job['id'])
+            if job['kind'] != 'archive':
+                self.result('ack', channel={'card': 100, 'staff': 200}.get(job['kind'], 151), **ack)
+                continue
+            self.assertEqual(context['trial']['reason'], 'Did not turn up to either raid.')
+            self.assertEqual(self.call('ack', channel=151, **ack).status_code, 409)
+            self.assertEqual(self.call('ack', channel=None, **ack).status_code, 409)
+            self.result('ack', channel=555, **ack)
+        self.assertEqual(self.members.calls[-1], ('channel_closed', 151))
+
+    def test_channel_deleted_by_hand_is_forgotten_but_a_dropped_archive_is_not(self):
+        members = self.with_members()
+        for user, bot_found_it_gone in ((1, True), (2, False)):
+            t = self.trial(user)
+            self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+            self.drain()
+            self.now += DAY
+            self.s.tick()
+            self.s.acquire_worker('one')
+            job = self.s.next_job('one')
+            self.assertEqual(job['kind'], 'archive')
+            if bot_found_it_gone:
+                self.s.finish_job(job, 'cancelled')
+            else:
+                # Staff drop it on the website; the channel may well still exist.
+                self.s.finish_job(job, 'uncertain')
+                self.s.finish_job(job, 'cancelled', reconciliation=True)
+        self.assertEqual([c for c in members.calls if c[0] == 'channel_closed'], [('channel_closed', 151)])
 
     def test_join_announces_the_volunteer_and_leave_withdraws_them(self):
         self.ready()
@@ -552,9 +716,10 @@ class TrialBoardTests(unittest.TestCase):
             return module
         created, simplified = load('024_add_trial_board.py'), load('026_simplify_trial_board.py')
         running, settings = load('027_trial_board_runs_by_default.py'), load('029_trial_board_settings.py')
+        verdicts = load('033_trial_verdicts.py')
         # Alembic's column operations ignore the schema translation these tests
         # isolate themselves with, so point those migrations at the test schema.
-        simplified.SCHEMA = running.SCHEMA = settings.SCHEMA = self.schema
+        simplified.SCHEMA = running.SCHEMA = settings.SCHEMA = verdicts.SCHEMA = self.schema
 
         def columns():
             inspector = sa.inspect(self.base)
@@ -567,12 +732,14 @@ class TrialBoardTests(unittest.TestCase):
                 self.assertTrue(c.execute(sa.select(state.c.paused)).scalar_one())
                 running.upgrade()
                 settings.upgrade()
+                verdicts.upgrade()
             self.assertFalse(c.execute(sa.select(state.c.paused)).scalar_one())
         migrated = columns()
         expected = {t.name: {c.name: c.nullable for c in t.columns} for t in metadata.sorted_tables}
         self.assertEqual(migrated, expected)
         with self.engine.begin() as c:
             with Operations.context(MigrationContext.configure(c)):
+                verdicts.downgrade()
                 settings.downgrade()
                 running.downgrade()
                 simplified.downgrade()

@@ -10,8 +10,12 @@ from typing import List, Optional
 
 from app import db
 from helper.clan_points_helper import increment_clan_points, PointTag
-from helper.set_discord_role import add_discord_role, remove_discord_roles
+from helper.set_discord_role import add_discord_role, remove_discord_role, remove_discord_roles
 from models.models import ClanDeparture, Users
+
+TRIALIST_RANK = "Trialist"
+# The rank a trialist gets when their trial is approved.
+FULL_MEMBER_RANK = "Quester"
 
 
 def _now() -> datetime.datetime:
@@ -37,6 +41,13 @@ def remove_from_clan(user: Users, update_discord_roles: bool = True) -> None:
     user.time_points = 0
     user.timestamp = _now()
     db.session.commit()
+
+
+def promote_trialist(user: Users) -> None:
+    """Makes a trialist a full member. The caller commits; the user must be a Trialist."""
+    user.rank = FULL_MEMBER_RANK
+    add_discord_role(user, FULL_MEMBER_RANK)
+    remove_discord_role(user, TRIALIST_RANK)
 
 
 def record_departure(discord_id: str) -> Optional[ClanDeparture]:

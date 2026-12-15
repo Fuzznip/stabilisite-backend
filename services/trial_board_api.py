@@ -134,9 +134,12 @@ class Settings:
         return self
 
 
-def build_board(engine, settings):
+def build_board(engine, settings, members=None):
+    """`members` carries out verdicts (services.trial_board_members.ClanMembers);
+    pass it wherever a trial can be closed or the clock can tick."""
     return TrialBoard(engine, quiet_days=settings.quiet_days, vouch_days=settings.vouch_days,
-                      closing_days=settings.closing_days, unclaimed_days=settings.unclaimed_days)
+                      closing_days=settings.closing_days, unclaimed_days=settings.unclaimed_days,
+                      members=members)
 
 
 class Controller:
@@ -255,7 +258,7 @@ class Controller:
                     raise RuleError('A stable request ID is required.')
                 return self.s.create(applicant, channel, self.cfg.trial_days, user, external_key=key)
             elif action == 'close':
-                return self.s.close(target(), user, data.get('outcome'))
+                return self.s.close(target(), user, data.get('outcome'), data.get('reason'))
             elif action == 'job':
                 return self.s.job(ident(data.get('delivery')))
             elif action == 'recover':
@@ -291,6 +294,12 @@ class Controller:
     def check_destination(self, job, channel):
         t = self.s.get(job['trial'])
         dest = json.loads(job['data']).get('dest') or DESTINATIONS.get(job['kind'], 'trial')
+        if dest == 'transcript':
+            # The transcripts channel is the bot's own setting; any real channel but the trial's will do.
+            ident(channel, 'Channel ID')
+            if channel == t['channel']:
+                raise RuleError('A transcript cannot be saved in the channel it is about to delete.')
+            return
         expected = {'queue': self.cfg.queue_channel_id, 'staff': self.cfg.staff_channel_id}.get(dest, t['channel'])
         if channel != expected:
             raise RuleError('Delivery receipt does not match its configured destination.')
