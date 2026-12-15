@@ -243,7 +243,7 @@ class Controller:
             raise RuleError('A Discord actor is required.')
         if action == 'volunteer':
             return self.s.volunteer(user)
-        if action in {'pause', 'resume', 'health', 'create', 'close', 'job', 'recover'}:
+        if action in {'pause', 'resume', 'health', 'create', 'close', 'undo', 'job', 'recover'}:
             require_staff()
             if action in ('pause', 'resume'):
                 self.s.pause(action == 'pause', user)
@@ -259,6 +259,11 @@ class Controller:
                 return self.s.create(applicant, channel, self.cfg.trial_days, user, external_key=key)
             elif action == 'close':
                 return self.s.close(target(), user, data.get('outcome'), data.get('reason'))
+            elif action == 'undo':
+                # Once closed, the trial is no longer the member's open one: take their latest.
+                trial = (ident(data['number'], 'Trial ID') if data.get('number') is not None
+                         else self.s.last_closed_for(ident(data.get('applicant'), 'Member ID')))
+                return self.s.undo(trial, user)
             elif action == 'job':
                 return self.s.job(ident(data.get('delivery')))
             elif action == 'recover':

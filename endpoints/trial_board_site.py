@@ -22,14 +22,14 @@ from app import app, db
 from helper.discord_helper import list_discord_channels, list_discord_roles
 from models.models import Users
 from models.trial_board import jobs as J, trials as T, volunteers as V
-from services.trial_board import RuleError
+from services.trial_board import RuleError, TrialBoard
 from services.trial_board_api import Controller, Settings, build_board
 from services.trial_board_members import ClanMembers
 
 log = logging.getLogger(__name__)
 
 # What a signed-in website user may ask for. Transport actions stay with the bot.
-SITE_ACTIONS = {'join', 'leave', 'vouch', 'close', 'pause', 'resume', 'recover'}
+SITE_ACTIONS = {'join', 'leave', 'vouch', 'close', 'undo', 'pause', 'resume', 'recover'}
 # Staff settle a message that did not send: `pending` sends it again,
 # `cancelled` drops it. Recording a receipt needs Discord, so it is not offered.
 SITE_RECOVERIES = {'pending', 'cancelled'}
@@ -65,6 +65,7 @@ def present_trial(trial):
                                        'reason', 'closed_at', 'archive_at')}
     # Approved, and waiting for the trial period to end before they become a Quester.
     out['promotion_pending'] = trial['membership'] == 'promote'
+    out['undoable'] = TrialBoard.undoable(trial)
     out['applicant'] = str(trial['applicant'])
     out['has_channel'] = trial['channel'] is not None
     out['volunteers'] = [str(u) for u in trial['volunteers']]
