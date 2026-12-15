@@ -77,6 +77,8 @@ class ClanApplications(db.Model, Serializer):
     combat_level = db.Column(db.Integer)
     # The applicant's application channel in Discord.
     discord_channel_id = db.Column(db.String)
+    # The staff ping posted in that channel on submission; deleted when the applicant is let in.
+    staff_ping_message_id = db.Column(db.String)
 
     def serialize(self):
         return Serializer.serialize(self)

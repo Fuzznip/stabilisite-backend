@@ -15,7 +15,8 @@ from helper.clan_requirements import (
     COMBAT_LEVEL, TOTAL_LEVEL, RequirementResult, clan_requirements,
 )
 from helper.discord_helper import (
-    add_discord_channel_member, discord_sync_enabled, send_discord_channel_message, send_discord_dm,
+    add_discord_channel_member, delete_discord_channel_message, discord_sync_enabled,
+    post_discord_channel_message, send_discord_channel_message, send_discord_dm,
 )
 
 STAFF_ROLE = "Staff"
@@ -70,11 +71,21 @@ def _send_to_shared_channel(message: str) -> bool:
     )
 
 
-def notify_clan_application(application, results: Optional[List[RequirementResult]]) -> None:
-    """Pings staff about a clan joining application, with the applicant's requirements check.
+def _delete_staff_ping(application) -> None:
+    """Removes the staff ping from the application's channel, if one is on record."""
+    if application.discord_channel_id and application.staff_ping_message_id:
+        if delete_discord_channel_message(application.discord_channel_id, application.staff_ping_message_id):
+            application.staff_ping_message_id = None
 
-    Goes to the application's staff-only channel, or to the shared channel when
-    that channel couldn't be created.
+
+def notify_clan_application(application, results: Optional[List[RequirementResult]]) -> None:
+    """Posts the applicant's answers in their application channel, then pings staff
+    there with the applicant's requirements check.
+
+    The channel is staff-only at this point. The ping's message ID is recorded on
+    the application (the caller commits) so it can be deleted when the applicant
+    is let in; the answers stay. When the channel couldn't be created, the ping
+    goes to the shared channel instead.
     Never raises: a notification problem must not fail the submission.
     """
     if not discord_sync_enabled():
@@ -95,9 +106,14 @@ def notify_clan_application(application, results: Optional[List[RequirementResul
             f"View the application: {applications_url('clan')}",
         ])
         if application.discord_channel_id:
-            sent = send_discord_channel_message(message, channel_id=application.discord_channel_id,
+            # Applying again reuses the channel: drop the ping from the last submission.
+            _delete_staff_ping(application)
+            for answers in application_messages.application_answers(application):
+                send_discord_channel_message(answers, channel_id=application.discord_channel_id)
+            sent = post_discord_channel_message(message, channel_id=application.discord_channel_id,
                                                 mention_roles=[STAFF_ROLE])
-            if sent:
+            if sent is not None:
+                application.staff_ping_message_id = sent.get("message_id")
                 return
         _send_to_shared_channel(message)
     except Exception:
@@ -120,8 +136,11 @@ def send_below_requirements_message(application) -> bool:
 
 def send_clan_invitation(application) -> bool:
     """Adds the applicant to their application channel and posts the invitation there,
-    pinging them. True only if both happened. Never raises."""
+    pinging them. True only if both happened. Never raises.
+
+    The staff ping is deleted first, so the applicant never sees it."""
     try:
+        _delete_staff_ping(application)
         channel = clan_application_channel(application)
         if not add_discord_channel_member(application.user_id, **channel):
             return False

@@ -62,28 +62,80 @@ class _App:
     meets_requirements = False
     total_level = 1713
     combat_level = 126
+    referral = "Reddit"
+    reason = "I want to learn to PvM"
+    goals = None
+    staff_ping_message_id = None
 
 
 def _capture_messages(monkeypatch):
+    """Records every channel message as (message, kwargs). Each gets a message ID: m1, m2, ..."""
     sent = []
+
+    def post(message, **kwargs):
+        sent.append((message, kwargs))
+        return {"channel_id": "555", "message_id": f"m{len(sent)}"}
+
     monkeypatch.setattr(application_notifications, "discord_sync_enabled", lambda: True)
+    monkeypatch.setattr(application_notifications, "post_discord_channel_message", post)
     monkeypatch.setattr(application_notifications, "send_discord_channel_message",
-                        lambda message, **kwargs: sent.append((message, kwargs)) or True)
+                        lambda message, **kwargs: post(message, **kwargs) is not None)
     return sent
 
 
-def test_clan_notification_goes_to_application_channel(monkeypatch):
+def _capture_deletes(monkeypatch):
+    deleted = []
+    monkeypatch.setattr(application_notifications, "delete_discord_channel_message",
+                        lambda channel_id, message_id: deleted.append((channel_id, message_id)) or True)
+    return deleted
+
+
+def test_clan_notification_posts_answers_then_pings_staff_in_application_channel(monkeypatch):
     sent = _capture_messages(monkeypatch)
+    application = _App()
 
-    application_notifications.notify_clan_application(_App(), evaluate_requirements(_levels(combat=99, other=60)))
+    application_notifications.notify_clan_application(application, evaluate_requirements(_levels(combat=99, other=60)))
 
-    assert len(sent) == 1
-    message, kwargs = sent[0]
+    assert len(sent) == 2
+    answers, kwargs = sent[0]
+    assert kwargs == {"channel_id": "555"}
+    assert "**What is your OSRS username?**\nZezima" in answers
+    assert "**How did you hear about us?**\nReddit" in answers
+    assert "**Why do you want to join?**\nI want to learn to PvM" in answers
+    assert "**What are your in-game goals?**\nNo answer" in answers
+    assert "applications?tab=" not in answers
+
+    message, kwargs = sent[1]
     assert kwargs == {"channel_id": "555", "mention_roles": ["Staff"]}
     assert "Does not meet the minimum requirements" in message
     assert "Total level: 1713 (minimum 1750) - **below minimum**" in message
     assert "Combat level: 126 (minimum 110)\n" in message
     assert "can only be rejected" in message
+    assert application.staff_ping_message_id == "m2"
+
+
+def test_applying_again_replaces_the_previous_staff_ping(monkeypatch):
+    _capture_messages(monkeypatch)
+    deleted = _capture_deletes(monkeypatch)
+    application = _App()
+    application.staff_ping_message_id = "old"
+
+    application_notifications.notify_clan_application(application, None)
+
+    assert deleted == [("555", "old")]
+    assert application.staff_ping_message_id == "m2"
+
+
+def test_long_answers_are_split_to_fit_discord_messages():
+    application = _App()
+    application.reason = "~" * 3000
+    application.goals = "b" * 1500
+
+    messages = application_messages.application_answers(application)
+
+    assert len(messages) > 1
+    assert all(len(message) <= 2000 for message in messages)
+    assert "".join(messages).count("~") == 3000
 
 
 def test_clan_notification_falls_back_to_shared_channel(monkeypatch):
@@ -112,6 +164,35 @@ def test_invitation_adds_applicant_then_pings_them(monkeypatch):
     message, kwargs = sent[0]
     assert kwargs == {"channel_id": "555", "mention_users": ["123"]}
     assert message.startswith("Hey <@123>!")
+
+
+def test_invitation_deletes_the_staff_ping_before_the_applicant_is_added(monkeypatch):
+    _capture_messages(monkeypatch)
+    order = []
+    monkeypatch.setattr(application_notifications, "delete_discord_channel_message",
+                        lambda channel_id, message_id: order.append(("delete", channel_id, message_id)) or True)
+    monkeypatch.setattr(application_notifications, "add_discord_channel_member",
+                        lambda user_id, **kwargs: order.append(("add", user_id)) or True)
+    application = _App()
+    application.staff_ping_message_id = "999"
+
+    assert application_notifications.send_clan_invitation(application) is True
+
+    assert order == [("delete", "555", "999"), ("add", "123")]
+    assert application.staff_ping_message_id is None
+
+
+def test_invitation_still_sent_when_the_staff_ping_cannot_be_deleted(monkeypatch):
+    sent = _capture_messages(monkeypatch)
+    monkeypatch.setattr(application_notifications, "delete_discord_channel_message",
+                        lambda channel_id, message_id: False)
+    monkeypatch.setattr(application_notifications, "add_discord_channel_member", lambda user_id, **kwargs: True)
+    application = _App()
+    application.staff_ping_message_id = "999"
+
+    assert application_notifications.send_clan_invitation(application) is True
+    assert len(sent) == 1
+    assert application.staff_ping_message_id == "999"
 
 
 def test_invitation_not_sent_when_applicant_cannot_be_added(monkeypatch):
