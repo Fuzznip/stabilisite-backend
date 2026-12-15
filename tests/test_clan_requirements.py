@@ -90,12 +90,26 @@ def _capture_deletes(monkeypatch):
     return deleted
 
 
-def test_clan_notification_posts_answers_then_pings_staff_in_application_channel(monkeypatch):
+def _capture_adds(monkeypatch, result=True):
+    added = []
+    monkeypatch.setattr(application_notifications, "add_discord_channel_member",
+                        lambda user_id, **kwargs: added.append((user_id, kwargs)) or result)
+    return added
+
+
+def _trial_board_channel(monkeypatch, channel_id="777"):
+    monkeypatch.setattr(application_notifications, "trial_board_channel_id", lambda: channel_id)
+
+
+def test_below_requirements_posts_answers_and_pings_staff_in_trial_board(monkeypatch):
     sent = _capture_messages(monkeypatch)
+    added = _capture_adds(monkeypatch)
+    _trial_board_channel(monkeypatch)
     application = _App()
 
     application_notifications.notify_clan_application(application, evaluate_requirements(_levels(combat=99, other=60)))
 
+    assert added == []  # told by DM; not let into the channel
     assert len(sent) == 2
     answers, kwargs = sent[0]
     assert kwargs == {"channel_id": "555"}
@@ -106,24 +120,98 @@ def test_clan_notification_posts_answers_then_pings_staff_in_application_channel
     assert "applications?tab=" not in answers
 
     message, kwargs = sent[1]
-    assert kwargs == {"channel_id": "555", "mention_roles": ["Staff"]}
+    assert kwargs == {"channel_id": "777", "mention_roles": ["Staff"]}
+    assert "in <#555>" in message
     assert "Does not meet the minimum requirements" in message
     assert "Total level: 1713 (minimum 1750) - **below minimum**" in message
     assert "Combat level: 126 (minimum 110)\n" in message
     assert "can only be rejected" in message
-    assert application.staff_ping_message_id == "m2"
+    assert application.staff_ping_message_id is None
 
 
-def test_applying_again_replaces_the_previous_staff_ping(monkeypatch):
-    _capture_messages(monkeypatch)
-    deleted = _capture_deletes(monkeypatch)
+def test_applicant_is_added_and_pinged_in_their_channel_and_staff_in_trial_board(monkeypatch):
+    sent = _capture_messages(monkeypatch)
+    added = _capture_adds(monkeypatch)
+    _trial_board_channel(monkeypatch)
     application = _App()
+    application.meets_requirements = True
+
+    application_notifications.notify_clan_application(application, None)
+
+    assert added == [("123", {"channel_id": "555"})]
+    assert [kwargs for _, kwargs in sent] == [
+        {"channel_id": "555"},
+        {"channel_id": "555", "mention_users": ["123"]},
+        {"channel_id": "777", "mention_roles": ["Staff"]},
+    ]
+    assert sent[1][0].startswith("Hey <@123>, thanks for applying")
+    assert "added to their application channel" in sent[2][0]
+
+
+def test_staff_told_when_applicant_could_not_be_added(monkeypatch):
+    sent = _capture_messages(monkeypatch)
+    _capture_adds(monkeypatch, result=False)
+    _trial_board_channel(monkeypatch)
+    application = _App()
+    application.meets_requirements = True
+
+    application_notifications.notify_clan_application(application, None)
+
+    assert [kwargs for _, kwargs in sent] == [{"channel_id": "555"}, {"channel_id": "777", "mention_roles": ["Staff"]}]
+    assert "couldn't be added" in sent[1][0]
+
+
+def test_applying_again_removes_a_staff_ping_left_in_the_channel(monkeypatch):
+    sent = _capture_messages(monkeypatch)
+    deleted = _capture_deletes(monkeypatch)
+    _capture_adds(monkeypatch)
+    _trial_board_channel(monkeypatch)
+    application = _App()
+    application.meets_requirements = True
     application.staff_ping_message_id = "old"
 
     application_notifications.notify_clan_application(application, None)
 
     assert deleted == [("555", "old")]
-    assert application.staff_ping_message_id == "m2"
+    assert application.staff_ping_message_id is None
+    assert sent[-1][1]["channel_id"] == "777"
+
+
+def test_staff_ping_falls_back_to_shared_channel_without_trial_board(monkeypatch):
+    sent = _capture_messages(monkeypatch)
+    _capture_adds(monkeypatch)
+    _trial_board_channel(monkeypatch, None)
+    application = _App()
+    application.meets_requirements = True
+
+    application_notifications.notify_clan_application(application, None)
+
+    message, kwargs = sent[-1]
+    assert kwargs["channel_name"] == "new-applications" and kwargs["mention_roles"] == ["Staff"]
+    assert "in <#555>" in message
+
+
+def test_trial_board_channel_is_off_when_trial_board_disabled(monkeypatch):
+    monkeypatch.setenv("TRIAL_BOARD_ENABLED", "false")
+    assert application_notifications.trial_board_channel_id() is None
+
+
+def test_trial_board_channel_is_none_when_trial_board_not_set_up(monkeypatch):
+    monkeypatch.setenv("TRIAL_BOARD_ENABLED", "true")
+    monkeypatch.delenv("TRIAL_BOARD_GUILD_ID", raising=False)
+    monkeypatch.setattr("services.trial_board_api.Settings.stored", classmethod(lambda cls, engine: None))
+    from app import app
+    with app.app_context():
+        assert application_notifications.trial_board_channel_id() is None
+
+
+def test_trial_board_channel_is_the_queue_channel(monkeypatch):
+    from app import app
+    from services.trial_board_api import Settings
+    monkeypatch.setenv("TRIAL_BOARD_ENABLED", "true")
+    monkeypatch.setattr(Settings, "load", classmethod(lambda cls, engine: Settings(1, 777, 888, [2], [3])))
+    with app.app_context():
+        assert application_notifications.trial_board_channel_id() == "777"
 
 
 def test_long_answers_are_split_to_fit_discord_messages():
@@ -140,6 +228,7 @@ def test_long_answers_are_split_to_fit_discord_messages():
 
 def test_clan_notification_falls_back_to_shared_channel(monkeypatch):
     sent = _capture_messages(monkeypatch)
+    _trial_board_channel(monkeypatch, None)
     application = _App()
     application.discord_channel_id = None
     application.meets_requirements = None

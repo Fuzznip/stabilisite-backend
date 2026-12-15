@@ -23,6 +23,13 @@ __4. Become a Full Member!__ Once 2 vouches are complete, you will be accepted a
 
 ## Let us know here when you would like to start your trial process and we can invite you in-game."""
 
+# Sent in the applicant's application channel, under their answers, as soon as they apply.
+RECEIVED = (
+    "Hey {mention}, thanks for applying to Stability! Your application is above. "
+    "Staff will review it and reply in this channel. "
+    "If you have any questions in the meantime, feel free to ask them here."
+)
+
 # Sent to the applicant when their account is below the minimum requirements.
 BELOW_REQUIREMENTS = (
     "Hey {mention}, unfortunately you don't meet the minimum requirements to join the clan. "
@@ -69,6 +76,10 @@ def application_answers(application) -> list:
             current = ""
         current = f"{current}\n\n{block}" if current else block
     return messages + [current]
+
+
+def received(user_id: str) -> str:
+    return RECEIVED.format(mention=f"<@{user_id}>")
 
 
 def invitation(user_id: str) -> str:

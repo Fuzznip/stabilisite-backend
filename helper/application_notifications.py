@@ -1,7 +1,7 @@
 """Discord messages around applications: staff pings on submission, and the
 messages a clan applicant gets as their application moves along.
 
-Clan applications ping staff straight away. Diary, raid tier and rank
+Clan applications ping staff straight away, in the trial board channel. Diary, raid tier and rank
 applications are queued and go out together in an hourly digest."""
 import datetime
 import logging
@@ -72,49 +72,86 @@ def _send_to_shared_channel(message: str) -> bool:
 
 
 def _delete_staff_ping(application) -> None:
-    """Removes the staff ping from the application's channel, if one is on record."""
+    """Removes a staff ping left in the application's channel, if one is on record.
+
+    Staff used to be pinged in the application channel itself, before the applicant
+    could see it. Pings now go to the trial board channel, so this only cleans up
+    after applications made before that change."""
     if application.discord_channel_id and application.staff_ping_message_id:
         if delete_discord_channel_message(application.discord_channel_id, application.staff_ping_message_id):
             application.staff_ping_message_id = None
 
 
-def notify_clan_application(application, results: Optional[List[RequirementResult]]) -> None:
-    """Posts the applicant's answers in their application channel, then pings staff
-    there with the applicant's requirements check.
+def trial_board_channel_id() -> Optional[str]:
+    """The trial board channel, where staff hear about new clan applications.
+    None when the trial board is off or not set up yet."""
+    if os.getenv("TRIAL_BOARD_ENABLED", "false").lower() != "true":
+        return None
+    # Imported here: the trial board service pulls in Flask blueprints and models.
+    from services.trial_board import RuleError
+    from services.trial_board_api import Settings
+    try:
+        return str(Settings.load(db.engine).queue_channel_id)
+    except RuleError as error:
+        logging.warning(f"Trial board channel unavailable for application pings: {error}")
+        return None
 
-    The channel is staff-only at this point. The ping's message ID is recorded on
-    the application (the caller commits) so it can be deleted when the applicant
-    is let in; the answers stay. When the channel couldn't be created, the ping
-    goes to the shared channel instead.
+
+def notify_clan_application(application, results: Optional[List[RequirementResult]]) -> None:
+    """Lets the applicant into their application channel and tells staff in the
+    trial board channel.
+
+    In the application channel: the applicant's answers, then, if they meet the
+    requirements, they are added to the channel and pinged so they know their
+    application arrived. Applicants below the requirements are told by DM instead
+    and are not added.
+
+    Staff are pinged in the trial board channel with the requirements check and a
+    link to the application channel, so the applicant never sees that ping. When
+    the trial board isn't set up, the ping goes to the shared channel instead.
     Never raises: a notification problem must not fail the submission.
     """
     if not discord_sync_enabled():
         return
     try:
-        if application.meets_requirements is False:
+        channel_id = application.discord_channel_id
+        below_requirements = application.meets_requirements is False
+        applicant_added = False
+        if channel_id:
+            # Applying again reuses the channel: drop any staff ping an older submission left there.
+            _delete_staff_ping(application)
+            for answers in application_messages.application_answers(application):
+                send_discord_channel_message(answers, channel_id=channel_id)
+            if not below_requirements and add_discord_channel_member(application.user_id, channel_id=channel_id):
+                applicant_added = send_discord_channel_message(
+                    application_messages.received(application.user_id),
+                    channel_id=channel_id,
+                    mention_users=[application.user_id],
+                )
+
+        if below_requirements:
             next_step = ("The applicant has been told they don't meet the requirements and to apply again once "
                          "they do. On the site this application can only be rejected.")
+        elif applicant_added:
+            next_step = ("They've been added to their application channel and told staff will reply there. "
+                         "Accepting the application on the site sends them the invitation.")
         else:
-            next_step = ("The applicant can't see this channel yet. Accepting the application on the site adds "
-                         "them here and sends them the invitation.")
+            next_step = ("They couldn't be added to an application channel. Accepting the application on the site "
+                         "tries again and sends them the invitation.")
+        where = f" in <#{channel_id}>" if channel_id else ""
         message = "\n".join([
-            f"New clan application from **{application.runescape_name}** (<@{application.user_id}>)",
+            f"New clan application from **{application.runescape_name}** (<@{application.user_id}>){where}",
             "",
             format_requirements_check(application.runescape_name, results),
             "",
             next_step,
             f"View the application: {applications_url('clan')}",
         ])
-        if application.discord_channel_id:
-            # Applying again reuses the channel: drop the ping from the last submission.
-            _delete_staff_ping(application)
-            for answers in application_messages.application_answers(application):
-                send_discord_channel_message(answers, channel_id=application.discord_channel_id)
-            sent = post_discord_channel_message(message, channel_id=application.discord_channel_id,
-                                                mention_roles=[STAFF_ROLE])
-            if sent is not None:
-                application.staff_ping_message_id = sent.get("message_id")
-                return
+
+        board_channel = trial_board_channel_id()
+        if board_channel and send_discord_channel_message(message, channel_id=board_channel,
+                                                          mention_roles=[STAFF_ROLE]):
+            return
         _send_to_shared_channel(message)
     except Exception:
         logging.exception("Failed to notify staff of clan application")
@@ -147,7 +184,9 @@ def send_clan_invitation(application) -> bool:
     """Adds the applicant to their application channel and posts the invitation there,
     pinging them. True only if both happened. Never raises.
 
-    The staff ping is deleted first, so the applicant never sees it."""
+    Applicants are normally added when they apply; adding again is harmless and
+    covers older applications and a failed add at submission. Any staff ping an
+    older submission left in the channel is deleted first."""
     try:
         _delete_staff_ping(application)
         channel = clan_application_channel(application)
