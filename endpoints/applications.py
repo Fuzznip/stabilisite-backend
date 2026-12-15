@@ -165,7 +165,7 @@ def create_application():
         remove_discord_roles(user, ["Guest", "Applicant"])
         set_discord_nickname(user.discord_id, application.runescape_name)
 
-    # Staff-only until the application is accepted; the applicant is added then.
+    # Created staff-only; notify_clan_application adds the applicant unless they're below the requirements.
     if not application.discord_channel_id:
         channel_id = create_discord_text_channel(channel_name=f"{application.runescape_name}-application", category="Applications", role_name_list=["Staff"])
         if channel_id:
@@ -173,7 +173,7 @@ def create_application():
             db.session.commit()
 
     notify_clan_application(application, results)
-    db.session.commit()  # the staff ping's message ID
+    db.session.commit()  # a cleared legacy staff ping
     if below_requirements:
         send_below_requirements_message(application)
     return _clan_application_json(application)
@@ -212,8 +212,9 @@ def delete_application(id):
 
 @app.route("/applications/<id>/invite", methods=['PUT'])
 def invite_application(id):
-    """Staff accept a pending application: the applicant is added to their
-    application channel and sent the invitation. The trial starts with /accept."""
+    """Staff accept a pending application: the applicant is sent the invitation in
+    their application channel (and added to it, if they aren't already). The trial
+    starts with /accept."""
     application = ClanApplications.query.filter_by(id=id).first()
     if application is None:
         return "Could not find Application", 404
