@@ -24,6 +24,7 @@ from models.models import Users
 from models.trial_board import jobs as J, trials as T, volunteers as V
 from services.trial_board import RuleError
 from services.trial_board_api import Controller, Settings, build_board
+from services.trial_board_members import ClanMembers
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ class Viewer:
 
     def __init__(self, user_id):
         self.settings = Settings.load(db.engine)
-        self.board = build_board(db.engine, self.settings)
+        self.board = build_board(db.engine, self.settings, ClanMembers())
         try:
             self.id = int(user_id)
         except (TypeError, ValueError):
@@ -60,7 +61,10 @@ class Viewer:
 
 
 def present_trial(trial):
-    out = {key: trial[key] for key in ('id', 'status', 'created', 'deadline', 'revision', 'outcome', 'last_activity')}
+    out = {key: trial[key] for key in ('id', 'status', 'created', 'deadline', 'revision', 'outcome', 'last_activity',
+                                       'reason', 'closed_at', 'archive_at')}
+    # Approved, and waiting for the trial period to end before they become a Quester.
+    out['promotion_pending'] = trial['membership'] == 'promote'
     out['applicant'] = str(trial['applicant'])
     out['has_channel'] = trial['channel'] is not None
     out['volunteers'] = [str(u) for u in trial['volunteers']]

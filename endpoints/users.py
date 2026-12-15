@@ -10,6 +10,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from helper.clan_points_helper import increment_clan_points, PointTag
+from helper.membership import remove_from_clan
 
 @app.route("/users", methods=['GET'])
 def get_users():
@@ -243,23 +244,7 @@ def remove_user_from_clan(id):
     if not user.is_member:
         return "User is not a member of the clan", 400
     
-    # Remove the user from the clan
-    old_rank = user.rank
-    user.is_member = False
-    user.rank = "Guest"
-    add_discord_role(user, "Guest")
-    # The rank they held, not the Guest rank just set (which would undo the line above).
-    remove_discord_roles(user, ["Member"] + ([old_rank] if old_rank and old_rank != "Guest" else []))
-    time_points = user.time_points
-    increment_clan_points(
-        user_id=user.discord_id,
-        points=-time_points,
-        tag=PointTag.TIME,
-        message="Removed from clan"
-    )
-
-    user.time_points = 0
-    user.timestamp = datetime.now(timezone.utc)
+    remove_from_clan(user)
     db.session.commit()
     
     return json.dumps(user.serialize(), cls=ModelEncoder)

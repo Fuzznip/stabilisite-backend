@@ -9,7 +9,7 @@ from models.models import DiaryApplications, DiaryTasks, ClanPointsLog, DiaryCom
 from helper.clan_points_helper import increment_clan_points, PointTag
 from helper.application_notifications import (
     notify_clan_application, queue_application_ping, send_application_digest, send_below_requirements_message,
-    send_clan_invitation,
+    send_clan_invitation, send_rejection_message,
 )
 from helper.clan_requirements import check_clan_requirements, clan_requirements, TOTAL_LEVEL, COMBAT_LEVEL
 import json, datetime
@@ -271,6 +271,8 @@ def reject_application(id):
     remove_discord_roles(user, ["Applied", "Applicant"])
 
     db.session.commit()
+    # Tell the applicant, with the reason staff gave (if any).
+    send_rejection_message(application, verdict_reason)
     return "Application rejected", 200
 
 @app.route("/applications/diary", methods=['GET'])

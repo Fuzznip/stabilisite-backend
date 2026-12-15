@@ -171,3 +171,25 @@ def test_client_cannot_set_review_fields(client, hiscores):
     body = response.get_json(force=True)
     assert body["status"] == "Pending"
     assert body["meets_requirements"] is False
+
+
+def test_rejected_applicant_is_told_why(client, hiscores, monkeypatch):
+    sent = []
+    monkeypatch.setattr("helper.application_notifications.send_discord_dm",
+                        lambda user_id, message: sent.append((user_id, message)) or True)
+    first = apply(client).get_json(force=True)["id"]
+    client.put(f"/applications/{first}/reject", json={"verdict_reason": "Not active enough yet"})
+
+    (user_id, message), = sent
+    assert user_id == APPLICANT
+    assert "for the following reason:\n\nNot active enough yet" in message
+
+
+def test_rejection_without_a_reason_still_tells_the_applicant(client, hiscores, monkeypatch):
+    sent = []
+    monkeypatch.setattr("helper.application_notifications.send_discord_dm",
+                        lambda user_id, message: sent.append(message) or True)
+    application_id = apply(client).get_json(force=True)["id"]
+    client.put(f"/applications/{application_id}/reject", json={})
+
+    assert "was not accepted at this time." in sent[0] and "No reason provided" not in sent[0]

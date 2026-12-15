@@ -33,6 +33,13 @@ BELOW_REQUIREMENTS = (
     "You're welcome to apply again once you do."
 )
 
+# Sent to the applicant when staff reject their clan application.
+REJECTED = (
+    "Hey {mention}, thanks for applying to Stability. "
+    "Unfortunately your application was not accepted at this time{because}\n\n"
+    "If you have any questions, please reach out to a staff member."
+)
+
 
 def invitation(user_id: str) -> str:
     return INVITATION.format(mention=f"<@{user_id}>", vouch_channel=TRIAL_VOUCH_CHANNEL_ID)
@@ -42,3 +49,9 @@ def below_requirements(user_id: str, runescape_name: str, total: int, combat: in
                        min_total: int, min_combat: int) -> str:
     return BELOW_REQUIREMENTS.format(mention=f"<@{user_id}>", name=runescape_name, total=total, combat=combat,
                                      min_total=min_total, min_combat=min_combat)
+
+
+def rejected(user_id: str, reason: str = None) -> str:
+    """`reason` is what staff wrote on the site; left out of the message when they gave none."""
+    because = f" for the following reason:\n\n{reason.strip()}" if reason and reason.strip() else "."
+    return REJECTED.format(mention=f"<@{user_id}>", because=because)

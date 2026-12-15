@@ -43,7 +43,15 @@ trials = sa.Table('trial_board_trials', metadata,
     sa.Column('revision', sa.Integer, nullable=False, server_default='1'),
     sa.Column('card', sa.BigInteger), sa.Column('outcome', sa.String(16)),
     # Last time a person wrote in the trial channel, and the last quiet reminder.
-    sa.Column('last_activity', sa.BigInteger), sa.Column('nudged', sa.BigInteger))
+    sa.Column('last_activity', sa.BigInteger), sa.Column('nudged', sa.BigInteger),
+    # The verdict: when staff gave it and, for a failed trial, why (the trialist is shown this).
+    sa.Column('reason', sa.Text), sa.Column('closed_at', sa.BigInteger),
+    # The rank change the verdict still owes: 'remove' (failed, leaves the clan now)
+    # or 'promote' (approved, becomes a Quester at the deadline). Null once done.
+    sa.Column('membership', sa.String(16)),
+    # When the trial channel is due to be saved as a transcript and deleted. Null
+    # until the verdict has fully played out, and again once that is queued.
+    sa.Column('archive_at', sa.BigInteger))
 sa.Index('uq_trial_board_active_applicant', trials.c.applicant, unique=True,
          postgresql_where=trials.c.status.not_in(['closed', 'cancelled']),
          sqlite_where=trials.c.status.not_in(['closed', 'cancelled']))

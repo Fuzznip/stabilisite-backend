@@ -2,14 +2,25 @@
 
 A trial opens when an application is accepted. Board members attach themselves
 to it, arrange things with the trialist in the trial's Discord channel, and
-leave vouches for staff, who record the outcome. There is no scheduling here;
-the only clockwork is a few reminders.
+leave vouches for staff, who give the verdict. There is no scheduling here;
+the only clockwork is a few reminders and what follows a verdict.
+
+A verdict ends the trial at once and then plays out by itself:
+
+- declined: the trialist is told why in their channel and leaves the clan
+  straight away; a day later the channel is saved as a transcript and deleted.
+- accepted: the trialist is told they become a Quester when the trial period
+  ends. At the deadline (or at once, if it has passed) they are promoted, staff
+  are pinged to set the in-game rank, and a day after that the channel is
+  saved and deleted.
+- withdrawn: recorded and nothing more.
 
 Every write locks one state row. This serializes checks across backend
 processes, rather than relying on a bot's in-memory lock.
 """
 from contextlib import contextmanager
 import json
+import logging
 import re
 import time
 import uuid
@@ -17,11 +28,18 @@ import sqlalchemy as sa
 from models.trial_board import (
     state, volunteers as V, trials as T, assignments as S, feedback as F, jobs as J, audit as A, requests as R)
 
+log = logging.getLogger(__name__)
+
 DAY = 86400
 OPEN = T.c.status.not_in(['closed', 'cancelled'])
 # Where each kind of message is delivered unless the job says otherwise.
+# `transcript` is the bot's own transcripts channel: `archive` saves the trial
+# channel there and then deletes it.
 DESTINATIONS = {'card': 'queue', 'welcome': 'trial', 'assigned': 'trial', 'left': 'trial',
-                'vouch': 'staff', 'staff': 'staff'}
+                'vouch': 'staff', 'staff': 'staff', 'verdict': 'trial', 'promoted': 'trial',
+                'archive': 'transcript'}
+# How long a trial channel stays open for closing words once its verdict has played out.
+CLOSING_WORDS = DAY
 
 
 class RuleError(ValueError):
@@ -29,8 +47,12 @@ class RuleError(ValueError):
 
 
 class TrialBoard:
-    def __init__(self, engine, clock=time.time, quiet_days=3, vouch_days=7, closing_days=5, unclaimed_days=2):
-        self.engine, self.clock = engine, clock
+    def __init__(self, engine, clock=time.time, quiet_days=3, vouch_days=7, closing_days=5, unclaimed_days=2,
+                 members=None):
+        """`members` carries out a verdict's rank changes (see
+        services.trial_board_members). Without it verdicts are recorded and
+        announced but nobody's rank or channel record changes."""
+        self.engine, self.clock, self.members = engine, clock, members
         self.unclaimed = unclaimed_days * DAY
         self.quiet, self.vouch_after, self.closing = quiet_days * DAY, vouch_days * DAY, closing_days * DAY
 
@@ -245,17 +267,75 @@ class TrialBoard:
         with self.engine.connect() as c:
             return [dict(r) for r in c.execute(query.order_by(F.c.id)).mappings()]
 
-    def close(self, trial, actor, outcome):
+    def close(self, trial, actor, outcome, reason=None):
+        """Staff's verdict. Ends the trial now; see the module docstring for what follows."""
         if outcome not in ('accepted', 'declined', 'withdrawn'):
             raise RuleError('Choose accepted, declined or withdrawn.')
+        if reason is not None and not isinstance(reason, str):
+            raise RuleError('The reason must be text.')
+        reason = (reason or '').strip()
+        if len(reason) > 1000 or (outcome == 'declined' and len(reason) < 5):
+            raise RuleError('Say why the trial failed in 5–1000 characters. The trialist is shown this.')
         with self.tx() as c:
             self.require_running(c)
             self._open(c, trial)
-            c.execute(T.update().where(T.c.id == trial).values(status='closed', outcome=outcome))
+            now = self.now()
+            values = dict(status='closed', outcome=outcome, reason=reason or None, closed_at=now)
+            if outcome == 'declined':
+                values.update(membership='remove', archive_at=now + CLOSING_WORDS)
+            elif outcome == 'accepted':
+                # The channel's last day starts once they have been promoted.
+                values.update(membership='promote')
+            c.execute(T.update().where(T.c.id == trial).values(**values))
             t = self.changed(c, trial)
+            if outcome != 'withdrawn':
+                self.enqueue(c, t, 'verdict', suffix='verdict', once=True)
             self.enqueue(c, t, 'staff', {'event': 'closed'}, 'closed', once=True)
             self.audit(c, actor, 'close:' + outcome, trial)
-            return t
+        self.settle()
+        return self.get(trial)
+
+    # ---- what a verdict still owes
+
+    def settle(self):
+        """Carry out the rank changes that have come due. Safe to call as often as you like.
+
+        Each change is made under the state lock, so two callers (the bot's
+        poll and someone loading the Trials page) cannot both act on one trial.
+        A failure is logged and tried again on the next call; both changes are
+        idempotent.
+        """
+        if self.members is None:
+            return
+        now = self.now()
+        with self.engine.connect() as c:
+            if c.execute(sa.select(state.c.paused).where(state.c.id == 1)).scalar_one():
+                return
+            due = c.execute(sa.select(T.c.id, T.c.applicant, T.c.membership).where(
+                T.c.status == 'closed', T.c.membership.is_not(None),
+                sa.or_(T.c.membership == 'remove', T.c.deadline <= now)).order_by(T.c.id)).all()
+        for trial, applicant, change in due:
+            try:
+                self._settle(trial, applicant, change)
+            except Exception as error:
+                log.error('Rank change after trial %s failed (%s); it will be tried again', trial, type(error).__name__)
+
+    def _settle(self, trial, applicant, change):
+        with self.tx() as c:
+            t = self.row(c, trial)
+            if t['membership'] != change:
+                return   # another caller got there first
+            done = bool(self.members.remove(applicant) if change == 'remove' else self.members.promote(applicant))
+            values = dict(membership=None)
+            if change == 'promote':
+                values['archive_at'] = self.now() + CLOSING_WORDS
+            c.execute(T.update().where(T.c.id == trial).values(**values))
+            if change == 'promote':
+                if done:
+                    self.enqueue(c, t, 'promoted', suffix='promoted', once=True)
+                # Not done: they left or changed rank since the verdict. Staff are told either way.
+                self.enqueue(c, t, 'staff', {'event': 'promoted' if done else 'not_promoted'}, 'promoted', once=True)
+            self.audit(c, None, f"{change}:{'done' if done else 'skipped'}", trial)
 
     # ---- activity and reminders
 
@@ -305,6 +385,13 @@ class TrialBoard:
                 if now - since >= self.quiet and (t['nudged'] or 0) < since:
                     self.enqueue(c, t, 'nudge', {'event': 'quiet', 'dest': in_channel}, f'quiet:{since}', once=True)
                     c.execute(T.update().where(T.c.id == ident).values(nudged=now))
+            # Closed trials whose day for closing words is over: save and delete the channel.
+            for ident in c.execute(sa.select(T.c.id).where(T.c.status == 'closed', T.c.archive_at <= now)).scalars().all():
+                t = self.row(c, ident)
+                if t['channel']:
+                    self.enqueue(c, t, 'archive', suffix='archive', once=True)
+                c.execute(T.update().where(T.c.id == ident).values(archive_at=None))
+        self.settle()
 
     # ---- delivery worker
 
@@ -355,6 +442,16 @@ class TrialBoard:
             c.execute(J.update().where(J.c.id == job['id']).values(status=status, message=message, channel=channel, error=error))
             if status == 'sent' and current['kind'] == 'card':
                 c.execute(T.update().where(T.c.id == current['trial']).values(card=message))
+            archived = None
+            # Sent: saved and deleted. Cancelled by the bot: it found the channel already deleted.
+            if current['kind'] == 'archive' and (status == 'sent' or (status == 'cancelled' and not reconciliation)):
+                archived = c.execute(sa.select(T.c.channel).where(T.c.id == current['trial'])).scalar()
+        if archived and self.members is not None:
+            # The channel is gone; a later application must be given a new one.
+            try:
+                self.members.channel_closed(archived)
+            except Exception as error:
+                log.error('Could not forget a deleted trial channel (%s)', type(error).__name__)
 
     def job(self, ident):
         with self.engine.connect() as c:

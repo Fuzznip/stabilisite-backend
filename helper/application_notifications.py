@@ -118,6 +118,15 @@ def send_below_requirements_message(application) -> bool:
         return False
 
 
+def send_rejection_message(application, reason: Optional[str]) -> bool:
+    """DMs the applicant that their clan application was rejected, with staff's reason. Never raises."""
+    try:
+        return send_discord_dm(application.user_id, application_messages.rejected(application.user_id, reason))
+    except Exception:
+        logging.exception("Failed to send rejection message")
+        return False
+
+
 def send_clan_invitation(application) -> bool:
     """Adds the applicant to their application channel and posts the invitation there,
     pinging them. True only if both happened. Never raises."""

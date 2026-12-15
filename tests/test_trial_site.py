@@ -261,3 +261,39 @@ def test_a_board_that_was_never_set_up_can_be_set_up_from_the_site(client, board
     assert save(client, STAFF).status_code == 200
     assert settings(client, STAFF).json["configured"] is True
     assert overview(client, STAFF)["is_staff"] is True
+
+
+def member(user):
+    db.session.expire_all()
+    found = Users.query.filter_by(discord_id=user).first()
+    return found.rank, found.is_member
+
+
+def test_failed_trial_needs_a_reason_and_takes_them_out_of_the_clan(client, board):
+    assert act(client, STAFF, "close", number=board, outcome="declined").status_code == 409
+    with app.app_context():
+        assert member(TRIALIST) == ("Trialist", True)
+
+    closed = act(client, STAFF, "close", number=board, outcome="declined", reason="Did not turn up to either raid.")
+    assert closed.status_code == 200, closed.json
+    result = closed.json["result"]
+    assert (result["outcome"], result["reason"]) == ("declined", "Did not turn up to either raid.")
+    assert result["promotion_pending"] is False
+    assert result["archive_at"] == result["closed_at"] + 86400      # a day for closing words
+    with app.app_context():
+        assert member(TRIALIST) == ("Guest", False)
+
+
+def test_approved_trialist_becomes_a_quester_when_the_trial_period_ends(client, board):
+    result = act(client, STAFF, "close", number=board, outcome="accepted").json["result"]
+    assert (result["promotion_pending"], result["archive_at"]) == (True, None)
+    with app.app_context():
+        assert member(TRIALIST) == ("Trialist", True)               # not before the deadline
+        with db.engine.begin() as c:
+            c.execute(sa.text("UPDATE new_stability.trial_board_trials SET deadline = 1"))
+
+    overview(client, STAFF)                                         # any look at the board moves the clock
+    with app.app_context():
+        assert member(TRIALIST) == ("Quester", True)
+    closed = overview(client, STAFF)["staff"]["closed"][0]
+    assert closed["promotion_pending"] is False and closed["archive_at"] is not None

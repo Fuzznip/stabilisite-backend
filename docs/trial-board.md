@@ -39,9 +39,38 @@ People see these members called "the Trial Board". In code and data they are
 3. They arrange a time in the channel and play. Nothing is scheduled here.
 4. Board members who took part leave a vouch: a recommendation and a note, for
    staff and their author only. Vouching without picking the trial up first is fine; it counts them in.
-5. Staff read the vouches and record the outcome. Ranks and roles are untouched.
+5. Staff read the vouches and give the verdict, which then carries itself out
+   (next section).
 
 The trialist only ever needs Discord.
+
+## Verdicts
+
+`close` ends the trial at once. What follows depends on the outcome:
+
+| Outcome | Straight away | Later |
+|---|---|---|
+| `declined` (needs a `reason`, 5–1000 characters, shown to the trialist) | Trialist told why in their channel. They leave the clan exactly as with `PUT /users/<id>/remove_from_clan`. Staff channel told, with a reminder to remove them in game. | 24 hours after the verdict the channel is saved as a transcript and deleted. |
+| `accepted` | Trialist welcomed and told they become a Quester when the trial period ends. | At the deadline (at once if it has passed): rank `Trialist` → `Quester`, Discord roles swapped, trialist told, staff role pinged in the staff channel to set the in-game rank. 24 hours after that the channel is saved and deleted. |
+| `withdrawn` | Outcome recorded, staff channel told. | Nothing. |
+
+How it is held together:
+
+- `trial_board_trials.membership` is the rank change still owed (`remove` or
+  `promote`). `TrialBoard.settle()` carries it out and clears it; it runs after
+  `close` and on every `tick`, and a failure is retried on the next one. The
+  changes themselves live in `services/trial_board_members.py`, the board's
+  only bridge to `users` and `applications`, and are idempotent.
+- A trialist approved but no longer a `Trialist` member at the deadline (they
+  left, or staff already changed their rank) is not touched; staff are told.
+- `archive_at` is when the channel closes. `tick` then queues an `archive`
+  job: the bot posts the transcript to its transcripts channel, deletes the
+  trial channel and acknowledges with the transcript message. On that receipt
+  `applications.discord_channel_id` is cleared, so applying again gets a new
+  channel. A trial with no channel has nothing to archive.
+- Role changes go through `helper/set_discord_role.py`, so like every other
+  rank change they only reach Discord in production.
+- While the board is paused nothing here advances.
 
 ## Reminders
 
@@ -59,7 +88,8 @@ loads the site's trials page.
 The quiet reminder fires once per silence and re-arms when someone writes again.
 Quiet, unclaimed and week reminders stop once a trial has a vouch. "Silent" is measured from
 the last message the bot reported (`activity`), a volunteer joining, or the start.
-Deadlines never close or decide anything.
+Deadlines never close or decide anything; they only set when an already
+approved trialist is promoted.
 
 ## Who is who
 
@@ -74,7 +104,8 @@ Deadlines never close or decide anything.
 
 Migrations `024` (tables), `026` (removes scheduling, adds volunteers and
 activity tracking), `027` (the board runs by default; the bot's reported
-problem is stored) and `029` (`trial_board_config`, the settings row). Tables are
+problem is stored), `029` (`trial_board_config`, the settings row) and `030`
+(verdict columns on trials: `reason`, `closed_at`, `membership`, `archive_at`). Tables are
 `new_stability.trial_board_*`: state/worker lease, volunteers (role holders),
 trials, assignments (volunteers per trial), feedback (vouches), jobs (outbox),
 audit and requests (idempotency).
@@ -101,7 +132,8 @@ validation failure, 503 disabled/unavailable. A trial is named by `number` or by
   `concern`, `notes`), `list`.
 - Anyone with access (staff, board, the trialist): `get`. Vouch notes are never
   in it.
-- Staff: `create` (`applicant`, `channel`, `request_id`), `close` (`outcome`),
+- Staff: `create` (`applicant`, `channel`, `request_id`), `close` (`outcome`,
+  and `reason` when declining),
   `pause`, `resume`, `health`, `job`, `recover` (`delivery`, `status`:
   `pending` to send again, `cancelled` to drop it, or `sent` with the `message`
   and `channel` it landed in). The bot has no commands for pause, resume, health
@@ -130,15 +162,21 @@ same rules as the bot. Discord IDs are returned as strings.
 - `PUT /trial-board/site/settings` `{user_id, settings}` (site admins only):
   validates and saves; 409 with the reason if they would not work.
 - `POST /trial-board/site/actions` `{user_id, action, data}` with `join`, `leave`,
-  `vouch`, `close`, `pause`, `resume`, and `recover` (`delivery`, `status`:
-  `pending` or `cancelled`)
+  `vouch`, `close` (`outcome`, `reason`), `pause`, `resume`, and `recover`
+  (`delivery`, `status`: `pending` or `cancelled`)
+
+Trials in these responses carry `reason`, `closed_at`, `archive_at` (when the
+channel closes, null before that is known and once it is queued) and
+`promotion_pending` (approved, waiting for the deadline).
 
 ## Delivery
 
 Messages are an outbox (`trial_board_jobs`): the backend stores what to send, the
 bot claims one job at a time under a lease, sends it and acknowledges with the
 message ID. Each job has a fixed destination (queue, staff or trial channel) and
-a receipt for the wrong one is refused. A lost claim becomes `uncertain` and is
+a receipt for the wrong one is refused. The one exception is `archive`, whose
+transcript lands in a channel only the bot knows; its receipt may name any
+channel except the trial channel it deletes. A lost claim becomes `uncertain` and is
 never resent automatically; later messages for that trial wait until staff
 settle it on the Trials page: send it again, or drop it if it did arrive or is
 no longer wanted. The bot may acknowledge `cancelled` for a reminder that turned
