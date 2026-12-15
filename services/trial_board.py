@@ -15,6 +15,10 @@ A verdict ends the trial at once and then plays out by itself:
   saved and deleted.
 - withdrawn: recorded and nothing more.
 
+Staff can undo an approval until the promotion happens, and a withdrawal at
+any time; the trial is open again and anyone already told is told it was a
+mistake. A failed trial cannot be undone: the trialist has left the clan.
+
 Every write locks one state row. This serializes checks across backend
 processes, rather than relying on a bot's in-memory lock.
 """
@@ -36,7 +40,7 @@ OPEN = T.c.status.not_in(['closed', 'cancelled'])
 # `transcript` is the bot's own transcripts channel: `archive` saves the trial
 # channel there and then deletes it.
 DESTINATIONS = {'card': 'queue', 'welcome': 'trial', 'assigned': 'trial', 'left': 'trial',
-                'vouch': 'staff', 'staff': 'staff', 'verdict': 'trial', 'promoted': 'trial',
+                'vouch': 'staff', 'staff': 'staff', 'verdict': 'trial', 'promoted': 'trial', 'undone': 'trial',
                 'archive': 'transcript'}
 # How long a trial channel stays open for closing words once its verdict has played out.
 CLOSING_WORDS = DAY
@@ -173,6 +177,14 @@ class TrialBoard:
             raise RuleError('They have no open trial. Ask staff to start one.')
         return found
 
+    def last_closed_for(self, applicant):
+        with self.engine.connect() as c:
+            found = c.execute(sa.select(T.c.id).where(T.c.applicant == applicant, T.c.status == 'closed')
+                              .order_by(T.c.id.desc())).scalar()
+        if found is None:
+            raise RuleError('They have no closed trial.')
+        return found
+
     def changed(self, c, trial):
         c.execute(T.update().where(T.c.id == trial).values(revision=T.c.revision + 1))
         t = self.row(c, trial)
@@ -288,12 +300,47 @@ class TrialBoard:
                 values.update(membership='promote')
             c.execute(T.update().where(T.c.id == trial).values(**values))
             t = self.changed(c, trial)
+            # Keyed by revision: a verdict that was taken back can be given again.
             if outcome != 'withdrawn':
-                self.enqueue(c, t, 'verdict', suffix='verdict', once=True)
-            self.enqueue(c, t, 'staff', {'event': 'closed'}, 'closed', once=True)
+                self.enqueue(c, t, 'verdict', suffix=f"verdict:{t['revision']}", once=True)
+            self.enqueue(c, t, 'staff', {'event': 'closed'}, f"closed:{t['revision']}", once=True)
             self.audit(c, actor, 'close:' + outcome, trial)
         self.settle()
         return self.get(trial)
+
+    @staticmethod
+    def undoable(t):
+        """A verdict can be taken back only while nothing it set in motion has happened:
+        approved but not yet promoted, or withdrawn. A failed trialist is already out of the clan."""
+        return t['status'] == 'closed' and (
+            t['outcome'] == 'withdrawn' or (t['outcome'] == 'accepted' and t['membership'] == 'promote'))
+
+    def undo(self, trial, actor):
+        """Staff gave a verdict by mistake. The trial is open again as if it had not been given."""
+        with self.tx() as c:
+            self.require_running(c)
+            t = self.row(c, trial)
+            if not self.undoable(t):
+                raise RuleError('Only an approval whose promotion has not happened yet, or a withdrawal, can be undone.')
+            if c.execute(sa.select(T.c.id).where(T.c.applicant == t['applicant'], OPEN)).first():
+                raise RuleError('This member already has another open trial.')
+            # What the verdict queued: drop what has not gone out, correct what has.
+            told = {'verdict': False, 'staff': False}
+            for job in c.execute(sa.select(J.c.id, J.c.kind, J.c.status).where(
+                    J.c.trial == trial, J.c.kind.in_(list(told)), J.c.created >= t['closed_at'])).all():
+                if job.status == 'pending':
+                    c.execute(J.update().where(J.c.id == job.id).values(status='cancelled'))
+                elif job.status != 'cancelled':
+                    told[job.kind] = True
+            c.execute(T.update().where(T.c.id == trial).values(
+                status='open', outcome=None, reason=None, closed_at=None, membership=None))
+            t = self.changed(c, trial)
+            if told['verdict']:
+                self.enqueue(c, t, 'undone', suffix=f"undone:{t['revision']}", once=True)
+            if told['staff']:
+                self.enqueue(c, t, 'staff', {'event': 'undone'}, f"undone:{t['revision']}", once=True)
+            self.audit(c, actor, 'undo', trial)
+            return t
 
     # ---- what a verdict still owes
 

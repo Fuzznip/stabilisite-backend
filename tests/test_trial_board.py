@@ -229,6 +229,50 @@ class TrialBoardTests(unittest.TestCase):
         self.s.tick()
         self.assertEqual((self.drain(), members.calls), (['card', 'staff'], []))
 
+    def test_misclicked_approval_is_undone_and_the_trialist_is_told(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(self.drain(), ['card', 'verdict', 'staff'])
+        undone = self.result('undo', self.staff, applicant=1)
+        self.assertEqual((undone['status'], undone['outcome'], undone['membership'], undone['closed_at']),
+                         ('open', None, None, None))
+        self.assertEqual(self.drain(), ['card', 'undone', 'staff'])
+        self.assertEqual(self.staff_events(t['id']), ['closed', 'undone'])
+        self.now += 15 * DAY
+        self.s.tick()
+        self.assertEqual(members.calls, [])                          # never promoted
+        # The verdict can be given again, and is announced again.
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertIn('verdict', self.drain())
+
+    def test_undo_before_the_verdict_went_out_sends_nothing(self):
+        self.with_members()
+        t = self.trial()
+        self.drain()
+        self.s.close(t['id'], 99, 'accepted')
+        self.s.undo(t['id'], 99)
+        self.assertEqual(self.drain(), ['card'])                     # verdict and staff note dropped
+
+    def test_only_harmless_verdicts_can_be_undone(self):
+        members = self.with_members()
+        t = self.trial()
+        self.assertEqual(self.call('undo', self.staff, number=t['id']).status_code, 409)       # still open
+        self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+        self.assertEqual(self.call('undo', self.staff, number=t['id']).status_code, 409)       # already removed
+        other = self.trial(2)
+        self.now += 15 * DAY
+        self.s.close(other['id'], 99, 'accepted')                    # promoted at once
+        self.assertEqual(members.calls[-1], ('promote', 2))
+        self.assertEqual(self.call('undo', self.staff, number=other['id']).status_code, 409)
+        third = self.trial(3)
+        self.s.close(third['id'], 99, 'withdrawn')
+        self.ready()
+        self.assertEqual(self.call('undo', self.voucher, number=third['id']).status_code, 409)  # staff only
+        self.assertEqual(self.result('undo', self.staff, number=third['id'])['status'], 'open')
+
     def test_trial_without_a_channel_has_nothing_to_archive(self):
         members = self.with_members()
         t = self.s.create(1, None, 14, 99)
