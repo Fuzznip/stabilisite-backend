@@ -299,6 +299,21 @@ def list_discord_channels() -> Optional[List[Dict[str, Any]]]:
         return None
 
 
+def list_discord_roles() -> Optional[List[Dict[str, Any]]]:
+    """The server's assignable roles, highest first. None when the bot can't be asked."""
+    if not discord_sync_enabled():
+        return None
+
+    url = os.getenv("DISCORD_BOT_API") + "/roles"
+    try:
+        response = requests.get(url, params={"token": os.getenv("DISCORD_BOT_API_TOKEN")}, timeout=10)
+        response.raise_for_status()
+        return response.json().get("roles")
+    except requests.exceptions.RequestException as e:
+        logging.error(f"Failed to list Discord roles: {str(e)}")
+        return None
+
+
 def _scheduled_event_body(name: str, start: datetime, end: datetime, channel_id: Optional[str],
                           location: Optional[str], image_url: Optional[str]) -> Dict[str, Any]:
     return {

@@ -505,6 +505,40 @@ class TrialBoardTests(unittest.TestCase):
         # Only something unresolved can be settled.
         self.assertEqual(self.call('recover', self.staff, delivery=job['id'], status='cancelled').status_code, 409)
 
+    # ---- settings live in the database
+
+    def test_settings_seed_once_from_the_old_variables_then_the_database_wins(self):
+        names = dict(TRIAL_BOARD_GUILD_ID='1', TRIAL_BOARD_QUEUE_CHANNEL_ID='100', TRIAL_BOARD_STAFF_CHANNEL_ID='200',
+                     TRIAL_BOARD_STAFF_ROLE_IDS='300', TRIAL_BOARD_VOLUNTEER_ROLE_IDS='400,401', TRIAL_BOARD_QUIET_DAYS='4')
+        with patch.dict(os.environ, names):
+            self.assertIsNone(Settings.stored(self.engine))
+            seeded = Settings.load(self.engine)
+            self.assertEqual((seeded.queue_channel_id, seeded.volunteer_role_ids, seeded.quiet_days), (100, [400, 401], 4))
+            # Changing the variables afterwards changes nothing: staff edit the database copy.
+            with patch.dict(os.environ, {'TRIAL_BOARD_QUEUE_CHANNEL_ID': '999'}):
+                self.assertEqual(Settings.load(self.engine).queue_channel_id, 100)
+            Settings(1, 110, 200, [300], [400], 21, 3, 7, 5, 2).save(self.engine, 99)
+            saved = Settings.load(self.engine)
+            self.assertEqual((saved.queue_channel_id, saved.trial_days, saved.volunteer_role_ids), (110, 21, [400]))
+
+    def test_unset_board_says_so_and_bad_settings_are_refused(self):
+        clear = {name: '' for name in ('TRIAL_BOARD_QUEUE_CHANNEL_ID', 'TRIAL_BOARD_STAFF_CHANNEL_ID',
+                                       'TRIAL_BOARD_STAFF_ROLE_IDS', 'TRIAL_BOARD_VOLUNTEER_ROLE_IDS')}
+        with patch.dict(os.environ, {'TRIAL_BOARD_GUILD_ID': '1', **clear}):
+            with self.assertRaisesRegex(RuleError, 'has not been set up'):
+                Settings.load(self.engine)
+            for bad in (Settings(1, 100, 100, [300], [400]),        # same channel twice
+                        Settings(1, 100, 200, [300], [300]),        # one role doing both jobs
+                        Settings(1, 100, 200, [], [400]),
+                        Settings(1, 0, 200, [300], [400]),
+                        Settings(1, 100, 200, [300], [400], trial_days=61)):
+                with self.assertRaises(RuleError):
+                    bad.save(self.engine, 99)
+            self.assertIsNone(Settings.stored(self.engine))
+        with patch.dict(os.environ, {'TRIAL_BOARD_GUILD_ID': ''}):
+            with self.assertRaisesRegex(RuleError, 'TRIAL_BOARD_GUILD_ID'):
+                Settings.load(self.engine)
+
     # ---- schema
 
     def test_migrations_build_the_model_schema_and_reverse(self):
@@ -517,10 +551,10 @@ class TrialBoardTests(unittest.TestCase):
             spec.loader.exec_module(module)
             return module
         created, simplified = load('024_add_trial_board.py'), load('026_simplify_trial_board.py')
-        running = load('027_trial_board_runs_by_default.py')
+        running, settings = load('027_trial_board_runs_by_default.py'), load('028_trial_board_settings.py')
         # Alembic's column operations ignore the schema translation these tests
         # isolate themselves with, so point those migrations at the test schema.
-        simplified.SCHEMA = running.SCHEMA = self.schema
+        simplified.SCHEMA = running.SCHEMA = settings.SCHEMA = self.schema
 
         def columns():
             inspector = sa.inspect(self.base)
@@ -532,12 +566,14 @@ class TrialBoardTests(unittest.TestCase):
                 simplified.upgrade()
                 self.assertTrue(c.execute(sa.select(state.c.paused)).scalar_one())
                 running.upgrade()
+                settings.upgrade()
             self.assertFalse(c.execute(sa.select(state.c.paused)).scalar_one())
         migrated = columns()
         expected = {t.name: {c.name: c.nullable for c in t.columns} for t in metadata.sorted_tables}
         self.assertEqual(migrated, expected)
         with self.engine.begin() as c:
             with Operations.context(MigrationContext.configure(c)):
+                settings.downgrade()
                 running.downgrade()
                 simplified.downgrade()
             c.execute(sa.select(sa.column('owner'), sa.column('windows'), sa.column('duration'))

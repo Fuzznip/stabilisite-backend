@@ -60,7 +60,7 @@ def board(monkeypatch):
         db.session.remove()
         with db.engine.begin() as c:
             c.execute(sa.text(
-                "TRUNCATE new_stability.trial_board_state, new_stability.trial_board_jobs, "
+                "TRUNCATE new_stability.trial_board_state, new_stability.trial_board_config, new_stability.trial_board_jobs, "
                 "new_stability.trial_board_requests, new_stability.trial_board_audit, "
                 "new_stability.trial_board_feedback, new_stability.trial_board_assignments, "
                 "new_stability.trial_board_volunteers, new_stability.trial_board_trials "
@@ -194,3 +194,70 @@ def test_staff_see_and_settle_messages_that_did_not_send(client, board):
         service.finish_job(second, "uncertain", error="Discord transport failure")
     assert act(client, STAFF, "recover", delivery=first["id"], status="cancelled").status_code == 200
     assert overview(client, STAFF)["staff"]["issues"] == []
+
+
+# ---- settings
+
+def settings(client, user):
+    return client.get(f"/trial-board/site/settings?user_id={user}")
+
+
+def save(client, user, **changes):
+    values = {"queue_channel_id": "100", "staff_channel_id": "200", "staff_role_ids": ["300"],
+              "volunteer_role_ids": ["400"], "trial_days": 14, "quiet_days": 3, "vouch_days": 7,
+              "closing_days": 5, "unclaimed_days": 2, **changes}
+    return client.put("/trial-board/site/settings", json={"user_id": user, "settings": values})
+
+
+def test_staff_read_and_change_settings_and_they_take_effect(client, board):
+    for user in (BOARD, TRIALIST, STRANGER, None):
+        assert settings(client, user).status_code == 409
+        assert save(client, user).status_code == 409
+
+    body = settings(client, STAFF).json
+    assert body["configured"] is True
+    assert body["settings"] == {
+        "queue_channel_id": "100", "staff_channel_id": "200", "staff_role_ids": ["300"],
+        "volunteer_role_ids": ["400"], "trial_days": 14, "quiet_days": 3, "vouch_days": 7,
+        "closing_days": 5, "unclaimed_days": 2}
+    # No bot to ask in tests, so there are no names to choose from.
+    assert body["channels"] is None and body["roles"] is None
+
+    saved = save(client, STAFF, queue_channel_id="110", volunteer_role_ids=["400", "401"], quiet_days=5)
+    assert saved.status_code == 200, saved.json
+    assert saved.json["settings"]["volunteer_role_ids"] == ["400", "401"]
+    assert overview(client, STAFF)["days"]["quiet"] == 5
+    # The bot is handed the same settings on its next poll.
+    with app.app_context():
+        from services.trial_board_api import Settings
+        current = Settings.load(db.engine)
+        assert (current.queue_channel_id, current.volunteer_role_ids) == (110, [400, 401])
+
+
+def test_bad_settings_are_refused_with_a_reason(client, board):
+    for changes in ({"staff_channel_id": "100"}, {"volunteer_role_ids": ["300"]}, {"staff_role_ids": []},
+                    {"queue_channel_id": "general"}, {"trial_days": 0}, {"vouch_days": "soon"},
+                    {"staff_role_ids": "300"}):
+        response = save(client, STAFF, **changes)
+        assert response.status_code == 409, changes
+        assert response.json["error"]
+    assert settings(client, STAFF).json["settings"]["staff_channel_id"] == "200"
+
+
+def test_a_board_that_was_never_set_up_can_be_set_up_from_the_site(client, board, monkeypatch):
+    with app.app_context():
+        with db.engine.begin() as c:
+            c.execute(sa.text("TRUNCATE new_stability.trial_board_config"))
+    for name in ("TRIAL_BOARD_QUEUE_CHANNEL_ID", "TRIAL_BOARD_STAFF_CHANNEL_ID",
+                 "TRIAL_BOARD_STAFF_ROLE_IDS", "TRIAL_BOARD_VOLUNTEER_ROLE_IDS"):
+        monkeypatch.delenv(name)
+
+    blocked = client.get(f"/trial-board/site/overview?user_id={STAFF}")
+    assert blocked.status_code == 409 and "Settings" in blocked.json["error"]
+    body = settings(client, STAFF).json
+    assert body["configured"] is False
+    assert body["settings"]["queue_channel_id"] == "" and body["settings"]["trial_days"] == 14
+
+    assert save(client, STAFF).status_code == 200
+    assert settings(client, STAFF).json["configured"] is True
+    assert overview(client, STAFF)["is_staff"] is True

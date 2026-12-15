@@ -17,7 +17,7 @@ def start_trial_for_application(engine, application):
     if os.getenv('TRIAL_BOARD_ENABLED', 'false').lower() != 'true':
         return None
     try:
-        settings = Settings.from_env()
+        settings = Settings.load(engine)
         channel = int(application.discord_channel_id) if application.discord_channel_id else None
         # A member who leaves and is re-accepted reuses their application row,
         # so the verdict time keeps each acceptance a distinct request.
