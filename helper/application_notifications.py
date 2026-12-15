@@ -1,9 +1,15 @@
 """Discord messages around applications: staff pings on submission, and the
-messages a clan applicant gets as their application moves along."""
+messages a clan applicant gets as their application moves along.
+
+Clan applications ping staff straight away. Diary, raid tier and rank
+applications are queued and go out together in an hourly digest."""
+import datetime
 import logging
 import os
 from typing import List, Optional
 
+from app import db
+from models.models import ApplicationStaffPing, DiaryApplications, RaidTierApplication, RankApplications
 from helper import application_messages
 from helper.clan_requirements import (
     COMBAT_LEVEL, TOTAL_LEVEL, RequirementResult, clan_requirements,
@@ -16,6 +22,17 @@ STAFF_ROLE = "Staff"
 APPLICATIONS_CATEGORY = "Applications"
 # Shared staff-only channel for submissions that don't get a channel of their own.
 NEW_APPLICATIONS_CHANNEL = "new-applications"
+
+# Applications batched into the digest: kind -> (model, applications page tab, heading).
+BATCHED_KINDS = {
+    "diary": (DiaryApplications, "diary", "Diary"),
+    "raid tier": (RaidTierApplication, "raids", "Raid tier"),
+    "rank": (RankApplications, "ranks", "Rank"),
+}
+# The digest waits until no application has been queued for this long.
+DIGEST_QUIET_PERIOD = datetime.timedelta(minutes=15)
+# Discord allows 2000 characters; the bot adds the role mention on top.
+DIGEST_MESSAGE_LIMIT = 1900
 
 
 def applications_url(tab: str) -> str:
@@ -118,18 +135,72 @@ def send_clan_invitation(application) -> bool:
         return False
 
 
-def notify_application_submitted(kind: str, tab: str, runescape_name: str, detail: str) -> None:
-    """Pings staff in the shared channel about a diary / raid tier / rank application.
+def queue_application_ping(kind: str, application, detail: str) -> None:
+    """Queues a diary / raid tier / rank application for the next staff digest.
 
-    `kind` is the label shown ("diary"), `tab` the applications page tab to link to.
-    Never raises.
+    `kind` is a key of BATCHED_KINDS. Never raises.
     """
     if not discord_sync_enabled():
         return
     try:
-        _send_to_shared_channel(
-            f"New {kind} application from **{runescape_name}**: {detail}\n"
-            f"View the application: {applications_url(tab)}"
-        )
+        db.session.add(ApplicationStaffPing(
+            kind=kind, application_id=str(application.id),
+            runescape_name=application.runescape_name, detail=detail,
+        ))
+        db.session.commit()
     except Exception:
-        logging.exception(f"Failed to notify staff of {kind} application")
+        db.session.rollback()
+        logging.exception(f"Failed to queue staff ping for {kind} application")
+
+
+def _digest_messages(pings) -> List[str]:
+    """The digest text, split so each message fits Discord's 2000 character limit."""
+    count = len(pings)
+    blocks = [f"{count} applications are waiting for review." if count != 1
+              else "1 application is waiting for review."]
+    for kind, (_, tab, label) in BATCHED_KINDS.items():
+        lines = [f"- **{p.runescape_name}**: {p.detail}" for p in pings if p.kind == kind]
+        if lines:
+            # Angle brackets stop Discord from adding a link preview per section.
+            blocks += ["", f"{label} ({len(lines)}): <{applications_url(tab)}>"] + lines
+
+    messages, current = [], ""
+    for line in blocks:
+        if current and len(current) + len(line) + 1 > DIGEST_MESSAGE_LIMIT:
+            messages.append(current)
+            current = ""
+        current = f"{current}\n{line}" if current else line
+    return messages + [current]
+
+
+def send_application_digest(now: Optional[datetime.datetime] = None) -> str:
+    """Pings staff once with every queued application that is still pending.
+
+    Called at the top of each hour (by the bot). Holds off while submissions are
+    still arriving: nothing is sent until the queue has been quiet for
+    DIGEST_QUIET_PERIOD, so a wave of applications lands in one digest.
+
+    Returns "empty", "waiting", "sent", or "failed" (the queue is kept for the next hour).
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    queued = ApplicationStaffPing.query.order_by(ApplicationStaffPing.queued_at).all()
+    if not queued:
+        return "empty"
+    if now - queued[-1].queued_at < DIGEST_QUIET_PERIOD:
+        return "waiting"
+
+    # Staff may have already dealt with some of these on the site.
+    pending = [p for p in queued if p.kind in BATCHED_KINDS and db.session.query(
+        BATCHED_KINDS[p.kind][0].query.filter_by(id=p.application_id, status="Pending").exists()).scalar()]
+    for index, message in enumerate(_digest_messages(pending) if pending else []):
+        sent = send_discord_channel_message(
+            message, channel_name=NEW_APPLICATIONS_CHANNEL, category=APPLICATIONS_CATEGORY,
+            mention_roles=[STAFF_ROLE] if index == 0 else [], create_roles=[STAFF_ROLE],
+        )
+        if not sent:
+            return "failed"
+
+    for ping in queued:
+        db.session.delete(ping)
+    db.session.commit()
+    return "sent" if pending else "empty"
