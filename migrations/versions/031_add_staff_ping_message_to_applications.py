@@ -3,16 +3,16 @@
 The ID of the message that pings staff about a new application, so it can be
 deleted when staff accept and the applicant is added to the channel.
 
-Revision ID: f7a8b9c0d1e2
-Revises: e6f7a8b9c0d1
+Revision ID: a8b9c0d1e2f3
+Revises: f7a8b9c0d1e2
 Create Date: 2026-12-15
 
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = 'f7a8b9c0d1e2'
-down_revision = 'e6f7a8b9c0d1'
+revision = 'a8b9c0d1e2f3'
+down_revision = 'f7a8b9c0d1e2'
 branch_labels = None
 depends_on = None
 
