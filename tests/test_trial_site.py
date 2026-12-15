@@ -130,22 +130,29 @@ def test_board_member_volunteers_vouches_and_staff_closes(client, board):
     assert (closed["status"], closed["outcome"]) == ("closed", "accepted")
 
 
-def test_vouch_notes_reach_staff_and_their_author_only(client, board):
+def test_vouch_notes_reach_staff_and_the_board_but_never_the_trialist(client, board):
     act(client, BOARD, "vouch", number=board, recommendation="concern", notes="Left mid-raid without a word.")
 
     def detail(user):
         return client.get(f"/trial-board/site/trials/{board}?user_id={user}")
 
-    assert detail(STAFF).json["vouches"][0]["notes"] == "Left mid-raid without a word."
-    own = detail(BOARD).json["vouches"]                         # a member can read back what they wrote
-    assert [(v["author"], v["notes"]) for v in own] == [(BOARD, "Left mid-raid without a word.")]
-    for user in (OTHER_BOARD, TRIALIST):
-        body = detail(user)
-        assert body.status_code == 200
-        assert body.json["vouches"] == []
-        assert "Left mid-raid" not in body.get_data(as_text=True)
-        assert body.json["trial"]["vouches"] == [BOARD]        # who vouched is visible, not what they said
+    for user in (STAFF, BOARD, OTHER_BOARD):                    # the whole board can speak up
+        vouches = detail(user).json["vouches"]
+        assert [(v["author"], v["notes"]) for v in vouches] == [(BOARD, "Left mid-raid without a word.")]
+    body = detail(TRIALIST)
+    assert body.status_code == 200
+    assert body.json["vouches"] == []
+    assert "Left mid-raid" not in body.get_data(as_text=True)
+    assert body.json["trial"]["vouches"] == [BOARD]            # who vouched is visible, not what they said
     assert detail(STRANGER).status_code == 409
+
+    # A board member on trial themselves reads nobody's notes about them.
+    with app.app_context():
+        own = TrialBoard(db.engine).create(int(OTHER_BOARD), 901, 14, int(STAFF))["id"]
+    act(client, BOARD, "vouch", number=own, recommendation="concern", notes="Quiet in voice chat.")
+    body = client.get(f"/trial-board/site/trials/{own}?user_id={OTHER_BOARD}")
+    assert body.status_code == 200 and body.json["vouches"] == []
+    assert "Quiet in voice" not in body.get_data(as_text=True)
 
 
 def test_only_board_members_act_and_only_listed_actions_exist(client, board):

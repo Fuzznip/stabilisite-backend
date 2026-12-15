@@ -163,12 +163,12 @@ def trial_board_overview():
 def trial_board_trial(number):
     viewer = Viewer(request.args.get('user_id'))
     trial = viewer.run('get', {'number': number})  # enforces who may see it
-    # Staff read every vouch; a board member can read back their own.
+    # Staff and the whole board read every vouch, so anyone can speak up about what
+    # others noticed. Never the trialist, even one who is on the board themselves.
     notes = []
-    if viewer.is_staff or viewer.is_volunteer:
+    if viewer.is_staff or (viewer.is_volunteer and viewer.id != trial['applicant']):
         notes = [{'author': str(r['author']), 'recommendation': r['recommendation'],
-                  'notes': r['notes'], 'created': r['created']} for r in viewer.board.vouches(
-                     number, None if viewer.is_staff else viewer.id)]
+                  'notes': r['notes'], 'created': r['created']} for r in viewer.board.vouches(number)]
     return jsonify(
         trial=present_trial(trial), vouches=notes, people=people(trial_people([trial])),
         paused=viewer.board.paused(), now=viewer.board.now(), me=str(viewer.id),
