@@ -131,7 +131,11 @@ def create_discord_text_channel(
         logging.error(f"Failed to create Discord text channel: {str(e)}")
         return None
 
-def send_discord_channel_message(
+def send_discord_channel_message(message: str, **kwargs) -> bool:
+    """Posts a message in a Discord channel. See post_discord_channel_message for the arguments."""
+    return post_discord_channel_message(message, **kwargs) is not None
+
+def post_discord_channel_message(
     message: str,
     channel_id: Optional[str] = None,
     channel_name: Optional[str] = None,
@@ -139,16 +143,18 @@ def send_discord_channel_message(
     mention_roles: List[str] = None,
     create_roles: List[str] = None,
     mention_users: List[str] = None
-) -> bool:
+) -> Optional[Dict[str, Any]]:
     """
     Posts a message in a Discord channel, pinging the given roles.
 
     Target the channel by `channel_id`, or by `channel_name` within `category`.
     A named channel that doesn't exist yet is created, visible only to `create_roles`.
     `<@id>` mentions in the message only ping the users listed in `mention_users`.
+
+    Returns the bot's response (`channel_id`, `message_id`) when the message was sent, None otherwise.
     """
     if not discord_sync_enabled():
-        return False
+        return None
 
     url = os.getenv("DISCORD_BOT_API") + "/channels/send-message"
     json_data = {
@@ -165,9 +171,29 @@ def send_discord_channel_message(
     try:
         response = requests.post(url, json=json_data, timeout=10)
         response.raise_for_status()
+        return response.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logging.error(f"Failed to send Discord channel message: {str(e)}")
+        return None
+
+def delete_discord_channel_message(channel_id: str, message_id: str) -> bool:
+    """Deletes a message from a Discord text channel. An already-deleted message counts as success (bot side)."""
+    if not discord_sync_enabled():
+        return False
+
+    url = os.getenv("DISCORD_BOT_API") + "/channels/delete-message"
+    json_data = {
+        "channel_id": channel_id,
+        "message_id": message_id,
+        "token": os.getenv("DISCORD_BOT_API_TOKEN")
+    }
+
+    try:
+        response = requests.post(url, json=json_data, timeout=10)
+        response.raise_for_status()
         return True
     except requests.exceptions.RequestException as e:
-        logging.error(f"Failed to send Discord channel message: {str(e)}")
+        logging.error(f"Failed to delete Discord channel message: {str(e)}")
         return False
 
 def add_discord_channel_member(
