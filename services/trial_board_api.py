@@ -3,13 +3,16 @@
 Discord identity/roles are asserted by the trusted bot, not by website clients.
 The backend repeats staff/board/participant checks on every operation.
 """
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 import hmac
 import json
 import logging
 import os
 import re
+import time
 from flask import Blueprint, jsonify, request
+import sqlalchemy as sa
+from models.trial_board import audit as A, config as C
 from services.trial_board import DESTINATIONS, RuleError, TrialBoard
 
 log = logging.getLogger(__name__)
@@ -36,33 +39,99 @@ class Settings:
     closing_days: int = 5
     unclaimed_days: int = 2
 
+    DAYS = ('trial_days', 'quiet_days', 'vouch_days', 'closing_days', 'unclaimed_days')
+
+    def check(self):
+        """Raise RuleError, in words staff can act on, unless these settings can run a board."""
+        try:
+            for value in (self.guild_id, self.queue_channel_id, self.staff_channel_id):
+                ident(value)
+            for role in (*self.staff_role_ids, *self.volunteer_role_ids):
+                ident(role)
+        except (RuleError, TypeError):
+            raise RuleError('Choose a trial board channel, a staff channel and the roles.')
+        if not self.staff_role_ids or not self.volunteer_role_ids:
+            raise RuleError('Choose at least one staff role and one Trial Board role.')
+        if set(self.staff_role_ids) & set(self.volunteer_role_ids):
+            raise RuleError('A role cannot be both a staff role and a Trial Board role.')
+        if self.queue_channel_id == self.staff_channel_id:
+            raise RuleError('The trial board channel and the staff channel must be different channels.')
+        if not all(type(getattr(self, name)) is int and 1 <= getattr(self, name) <= 60 for name in self.DAYS):
+            raise RuleError('Each number of days must be between 1 and 60.')
+        return self
+
+    @staticmethod
+    def guild():
+        """The Discord server. Fixed per deployment, like the bot's own GUILD_ID."""
+        try:
+            return ident(int(os.getenv('TRIAL_BOARD_GUILD_ID', '0')))
+        except (ValueError, RuleError):
+            raise RuleError('Set TRIAL_BOARD_GUILD_ID on the backend to the Discord server ID.')
+
     @classmethod
     def from_env(cls):
+        """Settings from TRIAL_BOARD_* variables: how they were set before the website could."""
         def roles(name):
             return [int(x.strip()) for x in os.environ.get(name, '').split(',') if x.strip()]
 
         def days(name, default):
             return int(os.getenv(name, str(default)))
         try:
-            result = cls(int(os.getenv('TRIAL_BOARD_GUILD_ID', '0')),
+            return cls(int(os.getenv('TRIAL_BOARD_GUILD_ID', '0')),
                 int(os.getenv('TRIAL_BOARD_QUEUE_CHANNEL_ID', '0')),
                 int(os.getenv('TRIAL_BOARD_STAFF_CHANNEL_ID', '0')),
                 roles('TRIAL_BOARD_STAFF_ROLE_IDS'), roles('TRIAL_BOARD_VOLUNTEER_ROLE_IDS'),
                 days('TRIAL_BOARD_TRIAL_DAYS', 14), days('TRIAL_BOARD_QUIET_DAYS', 3),
                 days('TRIAL_BOARD_VOUCH_DAYS', 7), days('TRIAL_BOARD_CLOSING_DAYS', 5),
-                days('TRIAL_BOARD_UNCLAIMED_DAYS', 2))
-            for value in [result.guild_id, result.queue_channel_id, result.staff_channel_id, *result.staff_role_ids, *result.volunteer_role_ids]:
-                ident(value)
-            if (not result.staff_role_ids or not result.volunteer_role_ids or
-                set(result.staff_role_ids) & set(result.volunteer_role_ids) or
-                result.queue_channel_id == result.staff_channel_id or
-                not 1 <= result.trial_days <= 60 or
-                not all(1 <= value <= 60 for value in (result.quiet_days, result.vouch_days, result.closing_days,
-                                                    result.unclaimed_days))):
-                raise ValueError()
-            return result
+                days('TRIAL_BOARD_UNCLAIMED_DAYS', 2)).check()
         except (ValueError, RuleError):
             raise RuleError('Set valid backend trial channel, role and reminder configuration.')
+
+    def _row(self):
+        return dict(queue_channel_id=self.queue_channel_id, staff_channel_id=self.staff_channel_id,
+                    staff_role_ids=json.dumps(self.staff_role_ids),
+                    volunteer_role_ids=json.dumps(self.volunteer_role_ids),
+                    **{name: getattr(self, name) for name in self.DAYS})
+
+    @classmethod
+    def stored(cls, engine):
+        """What staff saved on the website, or None if nothing has been saved yet."""
+        with engine.connect() as c:
+            row = c.execute(sa.select(C).where(C.c.id == 1)).mappings().first()
+        if row is None:
+            return None
+        return cls(cls.guild(), row['queue_channel_id'], row['staff_channel_id'],
+                   json.loads(row['staff_role_ids']), json.loads(row['volunteer_role_ids']),
+                   **{name: row[name] for name in cls.DAYS})
+
+    @classmethod
+    def load(cls, engine):
+        """The settings in force. The database is the only copy both the backend
+        and the bot read; the first time, it is filled in from the old
+        TRIAL_BOARD_* variables if those were set."""
+        found = cls.stored(engine)
+        if found is not None:
+            return found.check()
+        guild = cls.guild()
+        try:
+            seeded = cls.from_env()
+        except RuleError:
+            raise RuleError('The trial board has not been set up yet. Staff can do that on the website: Trials, then Settings.')
+        with engine.begin() as c:
+            if c.execute(sa.select(C.c.id).where(C.c.id == 1)).first() is None:
+                c.execute(C.insert().values(id=1, **seeded._row()))
+        return replace(seeded, guild_id=guild)
+
+    def save(self, engine, actor):
+        """Store these as the settings in force. They apply from the next request and bot poll."""
+        self.check()
+        with engine.begin() as c:
+            if c.execute(sa.select(C.c.id).where(C.c.id == 1).with_for_update()).first() is None:
+                c.execute(C.insert().values(id=1, **self._row()))
+            else:
+                c.execute(C.update().where(C.c.id == 1).values(**self._row()))
+            c.execute(A.insert().values(actor=actor, action='settings', created=int(time.time())))
+        return self
 
 
 def build_board(engine, settings):

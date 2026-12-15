@@ -52,7 +52,7 @@ def clean(monkeypatch):
     with app.app_context():
         db.session.remove()
         with db.engine.begin() as c:
-            c.execute(sa.text("TRUNCATE new_stability.trial_board_state, new_stability.trial_board_jobs, "
+            c.execute(sa.text("TRUNCATE new_stability.trial_board_state, new_stability.trial_board_config, new_stability.trial_board_jobs, "
                               "new_stability.trial_board_requests, new_stability.trial_board_audit, "
                               "new_stability.trial_board_feedback, new_stability.trial_board_assignments, "
                               "new_stability.trial_board_trials "

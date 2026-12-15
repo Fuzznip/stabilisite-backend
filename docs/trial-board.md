@@ -11,6 +11,20 @@ outcomes, see a problem the bot has reported, send again or drop a message that
 did not send, and, if they ever need to, pause everything (an emergency stop:
 no actions and no messages until they resume).
 
+## Settings
+
+Staff choose the two channels, the staff and Trial Board roles, and the trial
+length and reminder timings on the website (Trials, then Settings). They are
+stored in one row of `trial_board_config`; the backend reads it on every
+request and hands it to the bot on every poll, so both always agree and a
+change applies within a poll. Saves are audited (`settings`).
+
+Only two things stay in the environment: `TRIAL_BOARD_GUILD_ID` (which Discord
+server, fixed per deployment) and `TRIAL_BOARD_API_KEY`. The other
+`TRIAL_BOARD_*` variables named below are the old way to set these; if present
+when the row does not exist yet they fill it in once, and are ignored after.
+Until settings exist, every trial endpoint answers 409 saying so.
+
 ## How a trial runs
 
 1. Staff invite the applicant, then accept the application on the website once
@@ -59,8 +73,8 @@ Deadlines never close or decide anything.
 ## Database
 
 Migrations `024` (tables), `026` (removes scheduling, adds volunteers and
-activity tracking) and `027` (the board runs by default; the bot's reported
-problem is stored). Tables are
+activity tracking), `027` (the board runs by default; the bot's reported
+problem is stored) and `029` (`trial_board_config`, the settings row). Tables are
 `new_stability.trial_board_*`: state/worker lease, volunteers (role holders),
 trials, assignments (volunteers per trial), feedback (vouches), jobs (outbox),
 audit and requests (idempotency).
@@ -110,6 +124,11 @@ same rules as the bot. Discord IDs are returned as strings.
   messages that did not send (with the trialist) and `staff.bot_problem` is what
   the bot says is stopping it, or null.
 - `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff; a board member also gets their own)
+- `GET /trial-board/site/settings?user_id=` (site admins only): `settings`,
+  whether they are `configured`, and the server's text `channels` and `roles`
+  to choose from (both null when the bot cannot be asked).
+- `PUT /trial-board/site/settings` `{user_id, settings}` (site admins only):
+  validates and saves; 409 with the reason if they would not work.
 - `POST /trial-board/site/actions` `{user_id, action, data}` with `join`, `leave`,
   `vouch`, `close`, `pause`, `resume`, and `recover` (`delivery`, `status`:
   `pending` or `cancelled`)

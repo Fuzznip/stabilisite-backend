@@ -15,6 +15,19 @@ state = sa.Table('trial_board_state', metadata,
     sa.Column('worker', sa.String(64)), sa.Column('expires', sa.BigInteger),
     # What is stopping the bot from sending, as it last reported; null when all is well.
     sa.Column('problem', sa.String(300)))
+# Staff's settings, edited on the website. One row; absent until first saved or
+# seeded from the TRIAL_BOARD_* environment variables. Role lists are JSON arrays.
+config = sa.Table('trial_board_config', metadata,
+    sa.Column('id', sa.Integer, primary_key=True),
+    sa.Column('queue_channel_id', sa.BigInteger, nullable=False),
+    sa.Column('staff_channel_id', sa.BigInteger, nullable=False),
+    sa.Column('staff_role_ids', sa.Text, nullable=False),
+    sa.Column('volunteer_role_ids', sa.Text, nullable=False),
+    sa.Column('trial_days', sa.Integer, nullable=False),
+    sa.Column('quiet_days', sa.Integer, nullable=False),
+    sa.Column('vouch_days', sa.Integer, nullable=False),
+    sa.Column('closing_days', sa.Integer, nullable=False),
+    sa.Column('unclaimed_days', sa.Integer, nullable=False))
 # Everyone holding the Discord trial board role, as last reported by the bot.
 volunteers = sa.Table('trial_board_volunteers', metadata,
     sa.Column('user_id', sa.BigInteger, primary_key=True),

@@ -19,6 +19,7 @@ import sqlalchemy as sa
 from flask import jsonify, request
 
 from app import app, db
+from helper.discord_helper import list_discord_channels, list_discord_roles
 from models.models import Users
 from models.trial_board import jobs as J, trials as T, volunteers as V
 from services.trial_board import RuleError
@@ -37,7 +38,7 @@ class Viewer:
     """The signed-in user, with the board and the roles the rules need."""
 
     def __init__(self, user_id):
-        self.settings = Settings.from_env()
+        self.settings = Settings.load(db.engine)
         self.board = build_board(db.engine, self.settings)
         try:
             self.id = int(user_id)
@@ -182,3 +183,73 @@ def trial_board_site_action():
     viewer = Viewer(body.get('user_id'))
     result = viewer.run(action, data)
     return jsonify(result=present_trial(result) if isinstance(result, dict) else None)
+
+
+# ---- settings: staff choose the channels, roles and reminder timings here
+
+ID_FIELDS = ('queue_channel_id', 'staff_channel_id')
+ROLE_FIELDS = ('staff_role_ids', 'volunteer_role_ids')
+DEFAULT_DAYS = {'trial_days': 14, 'quiet_days': 3, 'vouch_days': 7, 'closing_days': 5, 'unclaimed_days': 2}
+
+
+def require_admin(user_id):
+    """Settings work before the board is set up, so this cannot go through Viewer."""
+    account = Users.query.filter_by(discord_id=str(user_id)).first() if user_id else None
+    if not account or not account.is_admin:
+        raise RuleError('Only staff can change the trial board settings.')
+    return int(account.discord_id)
+
+
+def present_settings():
+    """The saved settings (or blanks), plus the server's channels and roles to choose from."""
+    try:
+        current = Settings.load(db.engine)
+    except RuleError:
+        current = None
+    if current:
+        values = {name: str(getattr(current, name)) for name in ID_FIELDS}
+        values.update({name: [str(r) for r in getattr(current, name)] for name in ROLE_FIELDS})
+        values.update({name: getattr(current, name) for name in Settings.DAYS})
+    else:
+        values = {**{name: '' for name in ID_FIELDS}, **{name: [] for name in ROLE_FIELDS}, **DEFAULT_DAYS}
+    channels = list_discord_channels()
+    return {
+        'configured': current is not None,
+        'settings': values,
+        # None when the bot cannot be asked; the page then takes IDs by hand.
+        'channels': [c for c in channels if c.get('type') == 'text'] if channels is not None else None,
+        'roles': list_discord_roles(),
+    }
+
+
+def parse_settings(body):
+    def snowflake(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    def number(value):
+        return value if type(value) is int else snowflake(value) if isinstance(value, str) else 0
+    if not isinstance(body, dict) or not all(isinstance(body.get(name), list) for name in ROLE_FIELDS):
+        raise RuleError('Choose a trial board channel, a staff channel and the roles.')
+    return Settings(
+        Settings.guild(), snowflake(body.get('queue_channel_id')), snowflake(body.get('staff_channel_id')),
+        sorted({snowflake(r) for r in body['staff_role_ids']}), sorted({snowflake(r) for r in body['volunteer_role_ids']}),
+        **{name: number(body.get(name)) for name in Settings.DAYS})
+
+
+@app.route('/trial-board/site/settings', methods=['GET'])
+@guarded
+def trial_board_settings():
+    require_admin(request.args.get('user_id'))
+    return jsonify(present_settings())
+
+
+@app.route('/trial-board/site/settings', methods=['PUT'])
+@guarded
+def trial_board_save_settings():
+    body = request.get_json(silent=True) or {}
+    actor = require_admin(body.get('user_id'))
+    parse_settings(body.get('settings')).save(db.engine, actor)
+    return jsonify(present_settings())
