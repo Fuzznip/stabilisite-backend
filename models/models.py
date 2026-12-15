@@ -140,6 +140,18 @@ class RankApplications(db.Model, Serializer):
     def serialize(self):
         return Serializer.serialize(self)
 
+class ApplicationStaffPing(db.Model):
+    """A diary / raid tier / rank application staff haven't been pinged about yet.
+    Rows wait here until the next hourly digest, then are deleted."""
+    __tablename__ = 'application_staff_pings'
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    kind = db.Column(db.String, nullable=False)  # a key of application_notifications.BATCHED_KINDS
+    application_id = db.Column(db.String, nullable=False)
+    runescape_name = db.Column(db.String, nullable=False)
+    detail = db.Column(db.String, nullable=False)
+    queued_at = db.Column(db.DateTime(timezone=True), nullable=False,
+                          default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
 class TierApplications(db.Model, Serializer):
     __tablename__ = 'tier_applications'
     id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
