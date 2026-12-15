@@ -8,7 +8,8 @@ from models.models import ClanApplications, Users, RaidTierApplication, RaidTier
 from models.models import DiaryApplications, DiaryTasks, ClanPointsLog, DiaryCompletionLog
 from helper.clan_points_helper import increment_clan_points, PointTag
 from helper.application_notifications import (
-    notify_clan_application, notify_application_submitted, send_below_requirements_message, send_clan_invitation,
+    notify_clan_application, queue_application_ping, send_application_digest, send_below_requirements_message,
+    send_clan_invitation,
 )
 from helper.clan_requirements import check_clan_requirements, clan_requirements, TOTAL_LEVEL, COMBAT_LEVEL
 import json, datetime
@@ -368,7 +369,7 @@ def create_application_diary():
 
         db.session.add(data)
         db.session.commit()
-        notify_application_submitted("diary", "diary", data.runescape_name, f"{data.diary_name} ({data.diary_shorthand}, {data.time_split})")
+        queue_application_ping("diary", data, f"{data.diary_name} ({data.diary_shorthand}, {data.time_split})")
 
         return json.dumps(data.serialize(), cls=ModelEncoder), 201
     else: # If the diary is not timed, it is a one-off task
@@ -421,7 +422,7 @@ def create_application_diary():
                 data.party_ids.append(user.discord_id)
         db.session.add(data)
         db.session.commit()
-        notify_application_submitted("diary", "diary", data.runescape_name, f"{data.diary_name} ({data.diary_shorthand})")
+        queue_application_ping("diary", data, f"{data.diary_name} ({data.diary_shorthand})")
 
         return json.dumps(data.serialize(), cls=ModelEncoder), 201
 
@@ -688,7 +689,7 @@ def create_application_raid_tier():
     data.target_raid_tier_id = raid_tier.id
     db.session.add(data)
     db.session.commit()
-    notify_application_submitted("raid tier", "raids", data.runescape_name, f"{raid_tier.tier_name} Tier {raid_tier.tier_order}")
+    queue_application_ping("raid tier", data, f"{raid_tier.tier_name} Tier {raid_tier.tier_order}")
 
     return json.dumps(data.serialize(), cls=ModelEncoder), 201
 
@@ -857,7 +858,7 @@ def create_rank_application():
     application.timestamp = datetime.datetime.now(datetime.timezone.utc)
     db.session.add(application)
     db.session.commit()
-    notify_application_submitted("rank", "ranks", application.runescape_name, f"{application.desired_rank} rank")
+    queue_application_ping("rank", application, f"{application.desired_rank} rank")
 
     return json.dumps(application.serialize(), cls=ModelEncoder), 201
 
@@ -925,3 +926,10 @@ def reject_rank_application(id):
     db.session.commit()
     _notify_application_result("rank", id, "Rejected", application.user_id, application.verdict_reason)
     return "Application rejected", 200
+
+
+@app.route("/applications/staff-digest", methods=['POST'])
+def post_application_staff_digest():
+    """Sends the batched staff ping for queued diary / raid tier / rank applications.
+    The bot calls this at the top of every hour."""
+    return {"result": send_application_digest()}
