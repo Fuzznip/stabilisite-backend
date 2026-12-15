@@ -38,7 +38,7 @@ People see these members called "the Trial Board". In code and data they are
 `volunteers`.
 3. They arrange a time in the channel and play. Nothing is scheduled here.
 4. Board members who took part leave a vouch: a recommendation and a note, for
-   staff and their author only. Vouching without picking the trial up first is fine; it counts them in.
+   staff and the whole Trial Board to read on the website (never the trialist). Vouching without picking the trial up first is fine; it counts them in.
 5. Staff read the vouches and give the verdict, which then carries itself out
    (next section).
 
