@@ -1,8 +1,8 @@
 """Removing a member from the clan: membership, rank, time points and Discord roles."""
 import pytest
 from app import app, db
-from endpoints import users as endpoints
 from models.models import Users
+from services import clan_membership as endpoints
 
 MEMBER = "444555666"
 
