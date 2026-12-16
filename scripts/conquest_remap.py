@@ -1,7 +1,8 @@
 """
 Conquest territory remap script.
 
-Connects directly to the Railway production DB via psycopg2.
+Connects directly to the database named by DATABASE_USERNAME, DATABASE_PASSWORD
+and DATABASE_URL (see scripts/_db.py) via psycopg2.
 
 Steps:
   1. Create all missing triggers (standard drops only)
@@ -20,13 +21,9 @@ Territories left untouched (special triggers, noted at bottom):
 import psycopg2
 import psycopg2.extras
 
-conn = psycopg2.connect(
-    host='metro.proxy.rlwy.net',
-    port=18969,
-    user='postgres',
-    password='LKQvXMhlGSXmKAXbJrpLbzzVkSnuhdOi',
-    database='railway',
-)
+from _db import database_dsn
+
+conn = psycopg2.connect(database_dsn())
 conn.autocommit = False
 cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 

@@ -23,6 +23,13 @@ __4. Become a Full Member!__ Once 2 vouches are complete, you will be accepted a
 
 ## Let us know here when you would like to start your trial process and we can invite you in-game."""
 
+# Sent in the applicant's application channel, under their answers, as soon as they apply.
+RECEIVED = (
+    "Hey {mention}, thanks for applying to Stability! Your application is above. "
+    "Staff will review it and reply in this channel. "
+    "If you have any questions in the meantime, feel free to ask them here."
+)
+
 # Sent to the applicant when their account is below the minimum requirements.
 BELOW_REQUIREMENTS = (
     "Hey {mention}, unfortunately you don't meet the minimum requirements to join the clan. "
@@ -33,6 +40,47 @@ BELOW_REQUIREMENTS = (
     "You're welcome to apply again once you do."
 )
 
+# Sent to the applicant when staff reject their clan application.
+REJECTED = (
+    "Hey {mention}, thanks for applying to Stability. "
+    "Unfortunately your application was not accepted at this time{because}\n\n"
+    "If you have any questions, please reach out to a staff member."
+)
+
+
+# The application form's questions, posted with the applicant's answers in their
+# application channel: (application field, question). Keep in step with the site's form.
+APPLICATION_QUESTIONS = (
+    ("runescape_name", "What is your OSRS username?"),
+    ("referral", "How did you hear about us?"),
+    ("reason", "Why do you want to join?"),
+    ("goals", "What are your in-game goals?"),
+)
+# Discord caps a message at 2000 characters.
+MESSAGE_LIMIT = 1900
+
+
+def application_answers(application) -> list:
+    """The applicant's answers to the form, as one or more messages that each fit in Discord."""
+    blocks = [f"Application from **{application.runescape_name}** (<@{application.user_id}>)"]
+    for field, question in APPLICATION_QUESTIONS:
+        answer = (getattr(application, field, None) or "").strip() or "No answer"
+        block = f"**{question}**\n{answer}"
+        # An answer too long for one message is cut into pieces.
+        blocks += [block[i:i + MESSAGE_LIMIT] for i in range(0, len(block), MESSAGE_LIMIT)]
+
+    messages, current = [], ""
+    for block in blocks:
+        if current and len(current) + len(block) + 2 > MESSAGE_LIMIT:
+            messages.append(current)
+            current = ""
+        current = f"{current}\n\n{block}" if current else block
+    return messages + [current]
+
+
+def received(user_id: str) -> str:
+    return RECEIVED.format(mention=f"<@{user_id}>")
+
 
 def invitation(user_id: str) -> str:
     return INVITATION.format(mention=f"<@{user_id}>", vouch_channel=TRIAL_VOUCH_CHANNEL_ID)
@@ -42,3 +90,9 @@ def below_requirements(user_id: str, runescape_name: str, total: int, combat: in
                        min_total: int, min_combat: int) -> str:
     return BELOW_REQUIREMENTS.format(mention=f"<@{user_id}>", name=runescape_name, total=total, combat=combat,
                                      min_total=min_total, min_combat=min_combat)
+
+
+def rejected(user_id: str, reason: str = None) -> str:
+    """`reason` is what staff wrote on the site; left out of the message when they gave none."""
+    because = f" for the following reason:\n\n{reason.strip()}" if reason and reason.strip() else "."
+    return REJECTED.format(mention=f"<@{user_id}>", because=because)

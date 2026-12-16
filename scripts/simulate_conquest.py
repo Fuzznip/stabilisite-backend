@@ -14,14 +14,15 @@ import time
 import psycopg2
 import requests
 
-REMOTE_DB_URL = "postgresql://postgres:LKQvXMhlGSXmKAXbJrpLbzzVkSnuhdOi@metro.proxy.rlwy.net:18969/railway"
+from _db import database_dsn
+
 REMOTE_API_URL = "https://stability-backend-prototypes-production.up.railway.app/events/submit"
 
 EVENT_ID = "8986ee4e-e5e2-4d55-ad99-b9f26436a14e"
 
 
 def load_simulation_data(event_id: str):
-    conn = psycopg2.connect(REMOTE_DB_URL)
+    conn = psycopg2.connect(database_dsn())
     cur = conn.cursor()
 
     cur.execute("""

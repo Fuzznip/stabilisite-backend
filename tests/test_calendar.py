@@ -98,6 +98,17 @@ def test_helpers_do_nothing_outside_production(mocker):
     post.assert_not_called()
 
 
+@pytest.mark.parametrize("environment,enabled", [
+    ("production", True),
+    ("staging", True),
+    ("stabilisite-backend-pr-1", False),
+    ("local", False),
+])
+def test_sync_enabled_only_where_a_bot_is_deployed(monkeypatch, environment, enabled):
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", environment)
+    assert discord_helper.discord_sync_enabled() is enabled
+
+
 def test_create_helper_posts_and_returns_id(mocker, production):
     post = mocker.patch("helper.discord_helper.requests.post", return_value=_response(mocker, body={"id": "42"}))
     start, end = NOW + timedelta(days=1), NOW + timedelta(days=2)

@@ -14,9 +14,8 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from models.trial_board import metadata, state, jobs as J, trials as T
-from services.trial_board import TrialBoard
+from services.trial_board import DAY, RuleError, TrialBoard
 from services.trial_board_api import Settings, make_blueprint
-from services.trial_board_windows import RuleError, parse_windows
 
 
 def database_url():
@@ -29,6 +28,28 @@ def database_url():
     return url
 
 
+class FakeMembers:
+    """Stands in for services.trial_board_members.ClanMembers."""
+
+    def __init__(self, promotes=True):
+        self.calls, self.promotes, self.broken = [], promotes, False
+
+    def _record(self, name, ident, result=True):
+        if self.broken:
+            raise RuntimeError('Discord is down')
+        self.calls.append((name, ident))
+        return result
+
+    def remove(self, user):
+        return self._record('remove', user)
+
+    def promote(self, user):
+        return self._record('promote', user, self.promotes)
+
+    def channel_closed(self, channel):
+        return self._record('channel_closed', channel)
+
+
 class TrialBoardTests(unittest.TestCase):
     def setUp(self):
         self.schema = 'trial_test_' + uuid.uuid4().hex
@@ -38,7 +59,7 @@ class TrialBoardTests(unittest.TestCase):
         self.engine = self.base.execution_options(schema_translate_map={'new_stability': self.schema})
         metadata.create_all(self.engine)
         with self.engine.begin() as c:
-            c.execute(state.insert().values(id=1, paused=True))
+            c.execute(state.insert().values(id=1))
         self.now = int(datetime(2026, 11, 6, 12, tzinfo=timezone.utc).timestamp())
         self.s = TrialBoard(self.engine, clock=lambda: self.now)
         self.cfg = Settings(1, 100, 200, [300], [400])
@@ -50,10 +71,7 @@ class TrialBoardTests(unittest.TestCase):
         self.staff = {'id': 99, 'role_ids': [300]}
         self.user = {'id': 1, 'role_ids': []}
         self.voucher = {'id': 10, 'role_ids': [400]}
-        self.start = ((self.now + 2 * 86400 + 899) // 900) * 900
-        self.windows = [[self.start, self.start + 4 * 3600]]
-        self.raw = '\n'.join(datetime.fromtimestamp(s, timezone.utc).strftime('%Y-%m-%d %H:%M') + ' / ' +
-                            datetime.fromtimestamp(e, timezone.utc).strftime('%Y-%m-%d %H:%M') for s, e in self.windows)
+        self.other = {'id': 11, 'role_ids': [400]}
 
     def tearDown(self):
         self.env.stop()
@@ -71,36 +89,453 @@ class TrialBoardTests(unittest.TestCase):
         return response.json['result']
 
     def ready(self):
-        self.s.pause(False, 99)
-        for user in (10, 11):
-            self.s.approve(user, 'normal', 2, 99)
-            self.s.availability(user, self.windows, 'UTC', True)
+        self.s.sync_roles([10, 11])
 
     def trial(self, user=1):
-        t = self.s.create(user, 150 + user, 'normal', 60, 14, 99)
-        self.s.applicant_availability(t['id'], user, self.windows, 'UTC')
-        return self.s.get(t['id'])
+        return self.s.create(user, 150 + user, 14, 99)
 
-    def booked(self):
-        t = self.trial()
-        t = self.s.propose(t['id'], 10, self.start, t['revision'])
-        return self.s.confirm(t['id'], 1, t['revision'])
+    def jobs(self, trial=None):
+        """(kind, data) of every queued message, oldest first."""
+        with self.engine.connect() as c:
+            query = sa.select(J.c.kind, J.c.data).where(J.c.status != 'cancelled').order_by(J.c.id)
+            if trial is not None:
+                query = query.where(J.c.trial == trial)
+            return [(r.kind, json.loads(r.data)) for r in c.execute(query)]
 
-    def test_end_to_end_via_http_no_automatic_membership_changes(self):
-        self.result('resume', self.staff)
-        self.result('approve', self.staff, user=10)
-        self.result('availability', self.voucher, windows=self.raw, zone='UTC')
+    def nudges(self, trial):
+        return [data['event'] for kind, data in self.jobs(trial) if kind == 'nudge']
+
+    def drain(self, worker='one'):
+        """Deliver everything pending, as the bot would."""
+        self.s.acquire_worker(worker)
+        sent = []
+        while job := self.s.next_job(worker):
+            self.s.finish_job(job, 'sent', job['id'] + 1000, None)
+            sent.append(job['kind'])
+        return sent
+
+    # ---- the workflow
+
+    def test_end_to_end_via_http(self):
+        self.result('roles', users=[10, 11])
         t = self.result('create', self.staff, applicant=1, channel=151, request_id='app:123')
-        self.result('applicant_availability', self.user, number=t['id'], windows=self.raw, zone='UTC', revision=t['revision'])
-        t = self.result('get', self.user, number=t['id'])
-        slots = self.result('slots', self.voucher, number=t['id'])
-        t = self.result('propose', self.voucher, number=t['id'], start=slots[0][0], revision=t['revision'])
-        self.result('confirm', self.user, number=t['id'], revision=t['revision'])
-        self.now = slots[0][1]
-        self.result('feedback', self.voucher, number=t['id'], recommendation='recommend', notes='Listened and participated well.')
-        self.result('close', self.staff, number=t['id'], outcome='accepted')
-        self.assertEqual(self.s.get(t['id'])['outcome'], 'accepted')
+        self.assertEqual((t['status'], t['deadline']), ('open', self.now + 14 * DAY))
+        joined = self.result('join', self.voucher, applicant=1)
+        self.assertEqual(joined['volunteers'], [10])
+        self.assertEqual([k for k, _ in self.jobs(t['id'])], ['card', 'welcome', 'card', 'assigned'])
+        self.result('vouch', self.voucher, number=t['id'], recommendation='recommend', notes='Listened and participated well.')
+        self.result('vouch', self.other, applicant=1, recommendation='more_time', notes='Quiet but followed calls.')
+        seen = self.result('get', self.user, number=t['id'])   # the trialist sees who, never the notes
+        self.assertEqual((seen['volunteers'], seen['vouches']), ([10, 11], [10, 11]))
+        self.assertNotIn('notes', json.dumps(seen))
+        closed = self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual((closed['status'], closed['outcome']), ('closed', 'accepted'))
         self.assertFalse(any('users' in name and 'trial_board' not in name for name in metadata.tables))
+
+    # ---- verdicts
+
+    def with_members(self, promotes=True):
+        """Swap in a board whose rank changes are recorded instead of made."""
+        self.members = FakeMembers(promotes)
+        self.s = TrialBoard(self.engine, clock=lambda: self.now, members=self.members)
+        return self.members
+
+    def staff_events(self, trial):
+        return [data['event'] for kind, data in self.jobs(trial) if kind == 'staff']
+
+    def test_failed_trial_tells_them_why_removes_them_and_closes_the_channel_a_day_later(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        # The trialist is shown the reason, so there has to be one.
+        self.assertEqual(self.call('close', self.staff, number=t['id'], outcome='declined').status_code, 409)
+        self.assertEqual(self.call('close', self.staff, number=t['id'], outcome='declined', reason=' no ').status_code, 409)
+        closed = self.result('close', self.staff, number=t['id'], outcome='declined', reason='Did not turn up to either raid.')
+        self.assertEqual((closed['status'], closed['outcome'], closed['reason']),
+                         ('closed', 'declined', 'Did not turn up to either raid.'))
+        self.assertEqual(members.calls, [('remove', 1)])            # out of the clan straight away
+        self.assertEqual((closed['membership'], closed['archive_at']), (None, self.now + DAY))
+        self.assertEqual(self.drain(), ['card', 'verdict', 'staff'])
+        self.now += DAY - 60
+        self.s.tick()
+        self.assertEqual(self.drain(), [])                           # still open for closing words
+        self.now += 60
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(self.drain(), ['archive'])                  # once, however often the clock ticks
+        self.assertEqual(members.calls, [('remove', 1), ('channel_closed', 151)])
+        self.now += 5 * DAY
+        self.s.tick()
+        self.assertEqual((self.drain(), len(members.calls)), ([], 2))
+
+    def test_approved_trial_promotes_at_the_deadline_then_closes_the_channel_a_day_later(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        self.now += 6 * DAY
+        closed = self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual((closed['membership'], closed['archive_at']), ('promote', None))
+        self.assertEqual(self.drain(), ['card', 'verdict', 'staff'])
+        self.now += 8 * DAY - 60
+        self.s.tick()
+        self.assertEqual((members.calls, self.drain()), ([], []))    # not until the trial period ends
+        self.now += 60
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertEqual(self.staff_events(t['id']), ['closed', 'promoted'])   # staff set the in-game rank
+        self.assertEqual(self.drain(), ['promoted', 'staff'])
+        self.assertEqual(self.s.get(t['id'])['archive_at'], self.now + DAY)
+        self.now += DAY
+        self.s.tick()
+        self.assertEqual(self.drain(), ['archive'])
+        self.assertEqual(members.calls[-1], ('channel_closed', 151))
+
+    def test_approval_after_the_deadline_promotes_at_once(self):
+        members = self.with_members()
+        t = self.trial()
+        self.now += 15 * DAY
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertEqual(self.s.get(t['id'])['archive_at'], self.now + DAY)
+
+    def test_approved_trialist_who_left_is_not_promoted_and_staff_are_told(self):
+        members = self.with_members(promotes=False)
+        t = self.trial()
+        self.now += 15 * DAY
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertEqual(self.staff_events(t['id'])[-2:], ['closed', 'not_promoted'])
+        self.assertNotIn('promoted', [kind for kind, _ in self.jobs(t['id'])])
+        self.assertEqual(self.s.get(t['id'])['archive_at'], self.now + DAY)
+
+    def test_a_rank_change_that_fails_is_tried_again(self):
+        members = self.with_members()
+        members.broken = True
+        t = self.trial()
+        self.result('close', self.staff, number=t['id'], outcome='declined', reason='Left the clan chat.')
+        self.assertEqual(self.s.get(t['id'])['membership'], 'remove')
+        members.broken = False
+        self.s.tick()
+        self.assertEqual((members.calls, self.s.get(t['id'])['membership']), ([('remove', 1)], None))
+
+    def test_withdrawn_trial_is_only_recorded(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        closed = self.result('close', self.staff, number=t['id'], outcome='withdrawn')
+        self.assertEqual((closed['membership'], closed['archive_at'], closed['reason']), (None, None, None))
+        self.now += 30 * DAY
+        self.s.tick()
+        self.assertEqual((self.drain(), members.calls), (['card', 'staff'], []))
+
+    def test_misclicked_approval_is_undone_and_the_trialist_is_told(self):
+        members = self.with_members()
+        t = self.trial()
+        self.drain()
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(self.drain(), ['card', 'verdict', 'staff'])
+        undone = self.result('undo', self.staff, applicant=1)
+        self.assertEqual((undone['status'], undone['outcome'], undone['membership'], undone['closed_at']),
+                         ('open', None, None, None))
+        self.assertEqual(self.drain(), ['card', 'undone', 'staff'])
+        self.assertEqual(self.staff_events(t['id']), ['closed', 'undone'])
+        self.now += 15 * DAY
+        self.s.tick()
+        self.assertEqual(members.calls, [])                          # never promoted
+        # The verdict can be given again, and is announced again.
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [('promote', 1)])
+        self.assertIn('verdict', self.drain())
+
+    def test_undo_before_the_verdict_went_out_sends_nothing(self):
+        self.with_members()
+        t = self.trial()
+        self.drain()
+        self.s.close(t['id'], 99, 'accepted')
+        self.s.undo(t['id'], 99)
+        self.assertEqual(self.drain(), ['card'])                     # verdict and staff note dropped
+
+    def test_only_harmless_verdicts_can_be_undone(self):
+        members = self.with_members()
+        t = self.trial()
+        self.assertEqual(self.call('undo', self.staff, number=t['id']).status_code, 409)       # still open
+        self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+        self.assertEqual(self.call('undo', self.staff, number=t['id']).status_code, 409)       # already removed
+        other = self.trial(2)
+        self.now += 15 * DAY
+        self.s.close(other['id'], 99, 'accepted')                    # promoted at once
+        self.assertEqual(members.calls[-1], ('promote', 2))
+        self.assertEqual(self.call('undo', self.staff, number=other['id']).status_code, 409)
+        third = self.trial(3)
+        self.s.close(third['id'], 99, 'withdrawn')
+        self.ready()
+        self.assertEqual(self.call('undo', self.voucher, number=third['id']).status_code, 409)  # staff only
+        self.assertEqual(self.result('undo', self.staff, number=third['id'])['status'], 'open')
+
+    def test_trial_without_a_channel_has_nothing_to_archive(self):
+        members = self.with_members()
+        t = self.s.create(1, None, 14, 99)
+        self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+        self.now += 2 * DAY
+        self.s.tick()
+        self.assertNotIn('archive', self.drain())
+        self.assertEqual(members.calls, [('remove', 1)])
+
+    def test_transcript_receipt_may_name_any_channel_but_the_one_being_deleted(self):
+        self.with_members()
+        t = self.trial()
+        self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+        self.now += DAY
+        while context := self.result('dispatch', worker='one'):
+            job = context['job']
+            ack = dict(worker='one', delivery=job['id'], claim_token=job['claim_token'], status='sent', message=7000 + job['id'])
+            if job['kind'] != 'archive':
+                self.result('ack', channel={'card': 100, 'staff': 200}.get(job['kind'], 151), **ack)
+                continue
+            self.assertEqual(context['trial']['reason'], 'Did not turn up to either raid.')
+            self.assertEqual(self.call('ack', channel=151, **ack).status_code, 409)
+            self.assertEqual(self.call('ack', channel=None, **ack).status_code, 409)
+            self.result('ack', channel=555, **ack)
+        self.assertEqual(self.members.calls[-1], ('channel_closed', 151))
+
+    def test_channel_deleted_by_hand_is_forgotten_but_a_dropped_archive_is_not(self):
+        members = self.with_members()
+        for user, bot_found_it_gone in ((1, True), (2, False)):
+            t = self.trial(user)
+            self.s.close(t['id'], 99, 'declined', 'Did not turn up to either raid.')
+            self.drain()
+            self.now += DAY
+            self.s.tick()
+            self.s.acquire_worker('one')
+            job = self.s.next_job('one')
+            self.assertEqual(job['kind'], 'archive')
+            if bot_found_it_gone:
+                self.s.finish_job(job, 'cancelled')
+            else:
+                # Staff drop it on the website; the channel may well still exist.
+                self.s.finish_job(job, 'uncertain')
+                self.s.finish_job(job, 'cancelled', reconciliation=True)
+        self.assertEqual([c for c in members.calls if c[0] == 'channel_closed'], [('channel_closed', 151)])
+
+    def test_join_announces_the_volunteer_and_leave_withdraws_them(self):
+        self.ready()
+        t = self.trial()
+        self.s.join(t['id'], 10)
+        self.assertIn(('assigned', {'user': 10}), self.jobs(t['id']))
+        with self.assertRaises(RuleError):
+            self.s.join(t['id'], 10)
+        self.s.join(t['id'], 11)
+        self.assertEqual(self.s.get(t['id'])['volunteers'], [10, 11])
+        self.s.leave(t['id'], 10)
+        self.assertEqual(self.s.get(t['id'])['volunteers'], [11])
+        self.assertIn(('left', {'user': 10}), self.jobs(t['id']))
+        with self.assertRaises(RuleError):
+            self.s.leave(t['id'], 10)
+        self.s.join(t['id'], 10)   # and they can come back
+        self.assertEqual(self.jobs(t['id']).count(('assigned', {'user': 10})), 2)
+
+    def test_vouching_without_joining_first_counts_them_in_quietly(self):
+        self.ready()
+        t = self.trial()
+        self.s.vouch(t['id'], 10, 'recommend', 'Did a quick raid together.')
+        after = self.s.get(t['id'])
+        self.assertEqual((after['volunteers'], after['vouches']), ([10], [10]))
+        kinds = [k for k, _ in self.jobs(t['id'])]
+        self.assertIn('vouch', kinds)
+        self.assertNotIn('assigned', kinds)   # nothing to announce after the fact
+        with self.assertRaises(RuleError):
+            self.s.vouch(t['id'], 10, 'recommend', 'A second opinion from me.')
+
+    def test_board_member_edits_their_own_vouch_and_staff_see_the_new_version(self):
+        self.ready()
+        t = self.trial()
+        self.assertEqual(self.call('edit_vouch', self.voucher, number=t['id'], recommendation='concern',
+                                   notes='Nothing to edit yet.').status_code, 409)
+        self.s.vouch(t['id'], 10, 'recommend', 'Did a quick raid together.')
+        # Not yet posted: staff will read the edited version when it goes out; no second message.
+        self.result('edit_vouch', self.voucher, number=t['id'], recommendation='more_time', notes='Quiet on second look.')
+        self.assertEqual([d for k, d in self.jobs(t['id']) if k == 'vouch'], [{'feedback': 1}])
+        self.assertEqual(self.drain().count('vouch'), 1)
+        # Already posted: staff get the updated vouch.
+        self.result('edit_vouch', self.voucher, number=t['id'], recommendation='concern', notes='Left mid-raid twice.')
+        self.assertEqual([d for k, d in self.jobs(t['id']) if k == 'vouch'][-1], {'feedback': 1, 'edited': True})
+        self.assertEqual([(v['recommendation'], v['notes']) for v in self.s.vouches(t['id'])],
+                         [('concern', 'Left mid-raid twice.')])
+        self.assertEqual(self.call('edit_vouch', self.other, number=t['id'], recommendation='concern',
+                                   notes='Not my vouch to edit.').status_code, 409)
+        self.assertEqual(self.call('edit_vouch', self.voucher, number=t['id'], recommendation='great',
+                                   notes='x').status_code, 409)
+        self.s.close(t['id'], 99, 'withdrawn')
+        self.assertEqual(self.call('edit_vouch', self.voucher, number=t['id'], recommendation='recommend',
+                                   notes='Too late now.').status_code, 409)
+
+    def test_only_board_members_act_and_never_on_their_own_trial(self):
+        self.ready()
+        t = self.trial(1)
+        note = dict(recommendation='recommend', notes='Went well overall.')
+        for action, extra in (('join', {}), ('leave', {}), ('vouch', note)):
+            self.assertEqual(self.call(action, self.user, number=t['id'], **extra).status_code, 409)
+            self.assertEqual(self.call(action, {'id': 50, 'role_ids': [400]}, number=t['id'], **extra).status_code, 409)   # role not synced
+            self.assertEqual(self.call(action, {'id': 10, 'role_ids': []}, number=t['id'], **extra).status_code, 409)     # synced but role gone
+        own = self.trial(10)   # a board member who is themselves on trial
+        self.assertEqual(self.call('join', self.voucher, number=own['id']).status_code, 409)
+        self.assertEqual(self.call('vouch', self.voucher, number=own['id'], **note).status_code, 409)
+        self.assertEqual(self.call('vouch', self.voucher, number=t['id'], recommendation='great', notes='x').status_code, 409)
+        self.assertEqual(self.call('join', self.voucher, applicant=2).status_code, 409)   # no open trial
+        self.assertEqual(self.call('close', self.voucher, number=t['id'], outcome='accepted').status_code, 409)
+        self.s.close(t['id'], 99, 'withdrawn')
+        self.assertEqual(self.call('join', self.voucher, number=t['id']).status_code, 409)
+        self.assertEqual(self.call('vouch', self.voucher, number=t['id'], **note).status_code, 409)
+
+    def test_who_can_read_trials(self):
+        self.ready()
+        t = self.trial(1)
+        self.result('get', self.user, number=t['id'])
+        self.result('get', self.voucher, number=t['id'])
+        self.result('get', self.staff, number=t['id'])
+        self.assertEqual(self.call('get', {'id': 2, 'role_ids': []}, number=t['id']).status_code, 409)
+        self.assertEqual(self.call('list', self.user).status_code, 409)
+        self.assertEqual(len(self.result('list', self.voucher)), 1)
+
+    # ---- reminders
+
+    def test_quiet_reminder_after_three_silent_days_rearms_on_activity(self):
+        self.ready()
+        t = self.trial()
+        self.s.join(t['id'], 10)
+        self.now += 3 * DAY - 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), [])
+        self.now += 60
+        self.s.tick()
+        self.assertEqual(self.jobs(t['id'])[-1], ('nudge', {'event': 'quiet', 'dest': 'trial'}))
+        self.now += 2 * DAY
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), ['quiet'])          # one reminder per silence
+        self.assertTrue(self.result('activity', channel=151)['tracked'])
+        self.assertFalse(self.result('activity', channel=999)['tracked'])
+        self.now += 3 * DAY - 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']).count('quiet'), 1)   # they talked; clock restarted
+        self.now += 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']).count('quiet'), 2)
+
+    def test_board_is_pinged_when_nobody_picks_a_trial_up_for_two_days(self):
+        self.ready()
+        t = self.trial()
+        self.now += 2 * DAY - 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), [])
+        self.now += 60
+        self.s.tick()
+        self.assertEqual(self.jobs(t['id'])[-1], ('nudge', {'event': 'unclaimed', 'dest': 'queue'}))
+        self.now += 4 * DAY
+        self.s.tick()
+        # Once, and no quiet reminder in a channel with no volunteer to talk to.
+        self.assertEqual(self.nudges(t['id']), ['unclaimed'])
+
+    def test_unclaimed_ping_rearms_when_the_last_volunteer_steps_back(self):
+        self.ready()
+        t = self.trial()
+        self.now += DAY
+        self.s.join(t['id'], 10)
+        self.now += 2 * DAY
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), [])                 # picked up in time
+        self.s.leave(t['id'], 10)
+        self.now += 2 * DAY - 60
+        self.s.tick()
+        self.assertNotIn('unclaimed', self.nudges(t['id']))
+        self.now += 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']).count('unclaimed'), 1)
+
+    def test_week_reminder_only_without_vouches(self):
+        self.ready()
+        quiet, vouched = self.trial(1), self.trial(2)
+        self.s.vouch(vouched['id'], 10, 'recommend', 'Ran a few raids together.')
+        self.now += 7 * DAY
+        self.s.tick()
+        self.assertIn(('nudge', {'event': 'week', 'dest': 'trial'}), self.jobs(quiet['id']))
+        self.assertEqual(self.nudges(vouched['id']), [])          # vouched trials are left alone
+        self.s.tick()
+        self.assertEqual(self.nudges(quiet['id']).count('week'), 1)
+
+    def test_closing_reminder_five_days_out_then_staff_at_the_deadline(self):
+        self.ready()
+        t = self.trial()
+        self.s.vouch(t['id'], 10, 'recommend', 'Ran a few raids together.')
+        self.now += 9 * DAY - 60
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), [])
+        self.now += 60
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), ['closing'])
+        self.now += 5 * DAY
+        self.s.tick()
+        self.assertEqual(self.jobs(t['id'])[-1], ('staff', {'event': 'deadline'}))
+        self.assertEqual(self.s.get(t['id'])['status'], 'open')   # deadlines never decide anything
+
+    def test_reminders_survive_later_changes_but_not_closing(self):
+        self.ready()
+        t = self.trial()
+        self.now += 7 * DAY
+        self.s.tick()
+        self.s.join(t['id'], 10)   # bumps the revision; reminders must still go out
+        sent = self.drain()
+        self.assertIn('nudge', sent)
+        self.assertEqual(sent.count('card'), 1)   # only the newest card is posted
+        other = self.trial(2)
+        self.now += 7 * DAY
+        self.s.tick()
+        self.s.close(other['id'], 99, 'withdrawn')
+        self.assertNotIn('nudge', self.drain())
+
+    def test_paused_board_sends_nothing(self):
+        self.ready()
+        t = self.trial()
+        self.s.pause(True, 99)
+        self.now += 8 * DAY
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), [])
+        self.s.acquire_worker('one')
+        self.assertIsNone(self.s.next_job('one'))
+
+    # ---- board membership follows the Discord role
+
+    def test_discord_role_drives_board_membership(self):
+        self.assertTrue(self.result('role', user=10, present=True)['changed'])
+        self.assertFalse(self.result('role', user=10, present=True)['changed'])
+        self.assertTrue(self.s.volunteer(10)['approved'])
+        self.result('role', user=10, present=False)
+        self.assertFalse(self.s.volunteer(10)['approved'])
+        self.result('role', user=10, present=True)
+        self.assertTrue(self.s.volunteer(10)['approved'])
+
+    def test_full_role_sync_adds_and_removes_members(self):
+        for user in (10, 11):
+            self.s.sync_role(user, True)
+        self.assertEqual(self.result('roles', users=[11, 12])['changed'], 2)
+        self.assertFalse(self.s.volunteer(10)['approved'])
+        self.assertTrue(self.s.volunteer(11)['approved'])
+        self.assertTrue(self.s.volunteer(12)['approved'])
+        self.assertEqual(self.result('roles', users=[11, 12])['changed'], 0)
+
+    def test_transport_signals_are_bot_only_and_validated(self):
+        self.assertEqual(self.call('role', self.staff, user=10, present=True).status_code, 409)
+        self.assertEqual(self.call('roles', self.staff, users=[10]).status_code, 409)
+        self.assertEqual(self.call('activity', self.staff, channel=151).status_code, 409)
+        self.assertEqual(self.call('role', user=10, present='yes').status_code, 409)
+        self.assertEqual(self.call('roles', users='10').status_code, 409)
+        self.assertEqual(self.call('roles', users=[True]).status_code, 409)
+        self.assertIsNone(self.s.volunteer(10))
+        for gone in ('approve', 'disable', 'capacity', 'availability', 'propose', 'confirm', 'reopen'):
+            self.assertEqual(self.call(gone, self.staff, user=11, number=1).status_code, 409)
+
+    # ---- keys, pause, idempotency
 
     def test_disabled_or_missing_dedicated_key_fails_closed(self):
         os.environ.pop('TRIAL_BOARD_API_KEY')
@@ -116,121 +551,89 @@ class TrialBoardTests(unittest.TestCase):
         self.assertEqual(self.call('health', self.user).status_code, 409)
         self.assertEqual(self.call('dispatch', self.user, worker='test').status_code, 409)
 
-    def test_pause_default_and_readonly_status(self):
-        self.assertTrue(self.result('health', self.staff)['paused'])
-        self.assertEqual(self.call('create', self.staff, applicant=1, channel=151, request_id='a').status_code, 409)
+    def test_board_runs_until_staff_pause_it(self):
+        self.assertFalse(self.result('bootstrap')['paused'])
+        self.result('create', self.staff, applicant=1, channel=151, request_id='a')
+        self.assertEqual(self.call('pause', self.user).status_code, 409)
+        self.result('pause', self.staff)
+        self.assertEqual(self.call('create', self.staff, applicant=2, channel=152, request_id='b').status_code, 409)
         self.assertIsNone(self.result('dispatch', worker='test'))
+        self.result('resume', self.staff)
+        self.assertEqual(self.result('dispatch', worker='test')['job']['kind'], 'card')
 
-    def test_approval_and_role_do_not_implicitly_opt_in(self):
-        self.s.approve(10, 'normal', 2, 99)
-        self.assertFalse(self.s.volunteer(10)['active'])
-        self.assertEqual(self.call('availability', {'id': 10, 'role_ids': []}, windows=self.raw, zone='UTC').status_code, 409)
-        self.assertEqual(self.call('availability', {'id': 11, 'role_ids': [400]}, windows=self.raw, zone='UTC').status_code, 409)
+    def test_bot_reports_a_problem_without_pausing_and_clears_it(self):
+        self.assertIsNone(self.s.problem())
+        self.result('problem', message='Trial board channel: visible to @everyone.')
+        self.assertEqual(self.s.problem(), 'Trial board channel: visible to @everyone.')
+        self.assertFalse(self.s.paused())
+        self.result('problem', message=None)
+        self.assertIsNone(self.s.problem())
+        # Older bots asked for a pause here; that is now only a recorded problem.
+        self.result('suspend')
+        self.assertFalse(self.s.paused())
+        self.assertIsNotNone(self.s.problem())
+        self.assertEqual(self.call('problem', self.staff, message='x').status_code, 409)
+        self.assertEqual(self.call('problem', message='x' * 301).status_code, 409)
+        self.assertEqual(self.call('problem', message=5).status_code, 409)
 
-    def test_nonparticipants_cannot_confirm_reschedule_or_read_trials(self):
+    def test_bootstrap_lists_the_channels_to_watch(self):
         self.ready()
-        t = self.trial()
-        stranger = {'id': 123, 'role_ids': []}
-        for action in ('get', 'confirm', 'reopen'):
-            self.assertEqual(self.call(action, stranger, number=t['id'], revision=t['revision']).status_code, 409)
-
-    def test_stale_card_cannot_replace_applicant_availability(self):
-        self.ready()
-        t = self.trial()
-        self.assertEqual(self.call('applicant_availability', self.user, number=t['id'], revision=1, windows=self.raw, zone='UTC').status_code, 409)
+        self.trial(1)
+        closed = self.trial(2)
+        self.s.close(closed['id'], 99, 'withdrawn')
+        self.s.create(3, None, 14, 99)
+        boot = self.result('bootstrap')
+        self.assertEqual(boot['channels'], [151])
+        self.assertEqual(self.result('channels'), [151])
+        self.assertEqual(boot['config']['quiet_days'], 3)
 
     def test_request_id_replays_even_after_close_or_pause(self):
         self.ready()
-        t = self.s.create(1, 151, 'normal', 60, 14, 99, 'app:123')
+        t = self.s.create(1, 151, 14, 99, 'app:123')
         self.s.close(t['id'], 99, 'withdrawn')
         self.s.pause(True, 99)
-        replay = self.s.create(1, 151, 'normal', 60, 14, 99, 'app:123')
+        replay = self.s.create(1, 151, 14, 99, 'app:123')
         self.assertEqual(replay['id'], t['id'])
         self.assertTrue(replay['replayed'])
         with self.assertRaises(RuleError):
-            self.s.create(2, 151, 'normal', 60, 14, 99, 'app:123')
+            self.s.create(2, 151, 14, 99, 'app:123')
+
+    def test_intake_trial_can_start_paused_without_a_channel(self):
+        self.s.pause(True, 99)
+        with self.assertRaises(RuleError):
+            self.s.create(1, 151, 14, 99)
+        t = self.s.create(1, None, 14, None, external_key='application:a:1', allow_paused=True)
+        self.assertIsNone(t['channel'])
+        self.assertEqual(t['deadline'], self.now + 14 * DAY)
+        self.assertTrue(self.s.create(1, None, 14, None, external_key='application:a:1', allow_paused=True)['replayed'])
 
     def test_concurrent_start_requests_create_one_trial(self):
         self.ready()
         barrier = threading.Barrier(2)
         def start(_):
             barrier.wait()
-            return self.s.create(1, 151, 'normal', 60, 14, 99, 'app:123')
+            return self.s.create(1, 151, 14, 99, 'app:123')
         with ThreadPoolExecutor(2) as pool:
             rows = list(pool.map(start, range(2)))
         self.assertEqual(len({t['id'] for t in rows}), 1)
         self.assertEqual(sorted(t['replayed'] for t in rows), [False, True])
 
-    def test_concurrent_vouchers_can_only_claim_once(self):
+    def test_concurrent_joins_record_each_volunteer_once(self):
         self.ready()
         t = self.trial()
         barrier = threading.Barrier(2)
-        def propose(user):
+        def join(_):
             barrier.wait()
             try:
-                self.s.propose(t['id'], user, self.start, t['revision'])
-                return 'claimed'
+                self.s.join(t['id'], 10)
+                return True
             except RuleError:
-                return 'changed'
+                return False
         with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(propose, [10, 11]))
-        self.assertEqual(sorted(results), ['changed', 'claimed'])
+            self.assertEqual(sorted(pool.map(join, range(2))), [False, True])
+        self.assertEqual(self.s.get(t['id'])['volunteers'], [10])
 
-    def test_capacity_and_cross_trial_overlap_are_serialized(self):
-        self.ready()
-        self.s.approve(10, 'normal', 1, 99)
-        a, b = self.trial(1), self.trial(2)
-        self.s.propose(a['id'], 10, self.start, a['revision'])
-        self.assertEqual(self.s.available_slots(b['id'], 10), [])
-        self.s.approve(10, 'normal', 2, 99)
-        self.assertTrue(all(s >= self.start + 3600 for s, e in self.s.available_slots(b['id'], 10)))
-
-    def test_shared_pool_then_future_split(self):
-        self.ready()
-        t = self.s.create(1, 151, 'efficient', 60, 14, 99)
-        self.s.applicant_availability(t['id'], 1, self.windows, 'UTC')
-        self.assertTrue(self.s.available_slots(t['id'], 10))
-        split = TrialBoard(self.engine, clock=lambda: self.now, shared_pool=False)
-        self.assertEqual(split.available_slots(t['id'], 10), [])
-
-    def test_proposal_expires_and_reminders_are_deduplicated(self):
-        self.ready()
-        t = self.trial()
-        t = self.s.propose(t['id'], 10, self.start, t['revision'])
-        self.now = t['proposal_expires'] + 1
-        self.s.tick()
-        self.assertEqual(self.s.get(t['id'])['status'], 'open')
-        self.now = int(datetime(2026, 11, 6, 12, tzinfo=timezone.utc).timestamp())
-        self.s.close(t['id'], 99, 'withdrawn')
-        t = self.booked()
-        self.now = t['start'] - 100
-        self.s.tick()
-        self.s.tick()
-        with self.engine.connect() as c:
-            rows = list(c.execute(sa.select(J).where(J.c.trial == t['id'], J.c.kind == 'reminder')).mappings())
-        self.assertEqual(len(rows), 1)
-
-    def test_feedback_owner_and_start_time_checked_on_backend(self):
-        self.ready()
-        t = self.booked()
-        with self.assertRaises(RuleError):
-            self.s.feedback(t['id'], 10, 'recommend', 'Too early.')
-        self.now = self.start + 1
-        with self.assertRaises(RuleError):
-            self.s.feedback(t['id'], 11, 'recommend', 'Not the owner.')
-        self.s.feedback(t['id'], 10, 'concern', 'A private staff-only note.')
-        with self.assertRaises(RuleError):
-            self.s.feedback(t['id'], 10, 'concern', 'A duplicate note.')
-        self.assertNotIn('notes', json.dumps(self.result('get', self.user, number=t['id'])))
-
-    def test_durable_button_rehydration_after_backend_restart(self):
-        self.ready()
-        t = self.trial()
-        self.s.acquire_worker('one')
-        while job := self.s.next_job('one'):
-            self.s.finish_job(job, 'sent', job['id'] + 1000, 100 if job['kind'] == 'card' else 151)
-        restarted = TrialBoard(self.engine)
-        self.assertTrue(any(v['trial'] == t['id'] and v['kind'] == 'card' for v in restarted.views()))
+    # ---- delivery
 
     def test_worker_takeover_does_not_resend_ambiguous_message(self):
         self.ready()
@@ -261,10 +664,45 @@ class TrialBoardTests(unittest.TestCase):
         self.trial()
         context = self.result('dispatch', worker='one')
         job = context['job']
+        self.assertEqual(job['kind'], 'card')
         self.assertEqual(self.call('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='sent', message=999, channel=200).status_code, 409)
         for _ in range(2):
             self.result('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='sent', message=999, channel=100)
         self.assertEqual(self.s.get(job['trial'])['card'], 999)
+
+    def test_each_message_must_land_where_it_was_meant_to(self):
+        self.ready()
+        t = self.trial()                       # channel 151
+        self.s.join(t['id'], 10)
+        self.s.vouch(t['id'], 10, 'concern', 'Left mid-raid without a word.')
+        self.now += 9 * DAY
+        expected = {'card': 100, 'welcome': 151, 'assigned': 151, 'vouch': 200, 'nudge': 151}
+        seen = {}
+        while context := self.result('dispatch', worker='one'):
+            job = context['job']
+            if job['kind'] == 'vouch':
+                self.assertEqual(context['feedback']['notes'], 'Left mid-raid without a word.')
+            else:
+                self.assertNotIn('feedback', context)
+            wrong = 100 if expected[job['kind']] != 100 else 200
+            ack = dict(worker='one', delivery=job['id'], claim_token=job['claim_token'], status='sent', message=5000 + job['id'])
+            self.assertEqual(self.call('ack', channel=wrong, **ack).status_code, 409)
+            self.result('ack', channel=expected[job['kind']], **ack)
+            seen[job['kind']] = seen.get(job['kind'], 0) + 1
+        self.assertEqual(set(seen), set(expected))
+
+    def test_bot_can_drop_a_reminder_that_is_no_longer_needed(self):
+        self.ready()
+        t = self.trial()
+        self.drain()
+        self.now += 3 * DAY
+        context = self.result('dispatch', worker='one')
+        self.assertEqual(context['job']['kind'], 'nudge')
+        job = context['job']
+        self.result('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='cancelled')
+        self.assertEqual(self.s.job(job['id'])['status'], 'cancelled')
+        self.assertEqual(self.s.issues(), [])
+        self.assertEqual(t['id'], job['trial'])
 
     def test_reconciliation_requires_staff_and_matching_destination(self):
         self.ready()
@@ -274,30 +712,106 @@ class TrialBoardTests(unittest.TestCase):
         self.result('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='uncertain')
         self.assertEqual(self.call('recover', self.user, delivery=job['id'], status='pending').status_code, 409)
         self.assertEqual(self.call('recover', self.staff, delivery=job['id'], status='sent', message=999, channel=200).status_code, 409)
+        self.assertEqual([(i['id'], i['applicant']) for i in self.s.issues()], [(job['id'], 1)])
         self.result('recover', self.staff, delivery=job['id'], status='sent', message=999, channel=100)
         self.assertEqual(self.s.issues(), [])
 
-    def test_migration_upgrade_downgrade_round_trip(self):
+    def test_staff_can_resend_or_drop_a_message_that_did_not_send(self):
+        self.ready()
+        self.trial()
+
+        def fail_next():
+            job = self.result('dispatch', worker='one')['job']
+            self.result('ack', worker='one', delivery=job['id'], claim_token=job['claim_token'], status='failed')
+            return job
+        job = fail_next()
+        self.assertIsNone(self.result('dispatch', worker='one'))      # the trial waits on it
+        self.result('recover', self.staff, delivery=job['id'], status='pending')
+        again = fail_next()
+        self.assertEqual(again['id'], job['id'])
+        self.result('recover', self.staff, delivery=job['id'], status='cancelled')
+        self.assertEqual(self.s.job(job['id'])['status'], 'cancelled')
+        self.assertEqual(self.s.issues(), [])
+        self.assertNotEqual(self.result('dispatch', worker='one')['job']['id'], job['id'])
+        # Only something unresolved can be settled.
+        self.assertEqual(self.call('recover', self.staff, delivery=job['id'], status='cancelled').status_code, 409)
+
+    # ---- settings live in the database
+
+    def test_settings_seed_once_from_the_old_variables_then_the_database_wins(self):
+        names = dict(TRIAL_BOARD_GUILD_ID='1', TRIAL_BOARD_QUEUE_CHANNEL_ID='100', TRIAL_BOARD_STAFF_CHANNEL_ID='200',
+                     TRIAL_BOARD_STAFF_ROLE_IDS='300', TRIAL_BOARD_VOLUNTEER_ROLE_IDS='400,401', TRIAL_BOARD_QUIET_DAYS='4')
+        with patch.dict(os.environ, names):
+            self.assertIsNone(Settings.stored(self.engine))
+            seeded = Settings.load(self.engine)
+            self.assertEqual((seeded.queue_channel_id, seeded.volunteer_role_ids, seeded.quiet_days), (100, [400, 401], 4))
+            # Changing the variables afterwards changes nothing: staff edit the database copy.
+            with patch.dict(os.environ, {'TRIAL_BOARD_QUEUE_CHANNEL_ID': '999'}):
+                self.assertEqual(Settings.load(self.engine).queue_channel_id, 100)
+            Settings(1, 110, 200, [300], [400], 21, 3, 7, 5, 2).save(self.engine, 99)
+            saved = Settings.load(self.engine)
+            self.assertEqual((saved.queue_channel_id, saved.trial_days, saved.volunteer_role_ids), (110, 21, [400]))
+
+    def test_unset_board_says_so_and_bad_settings_are_refused(self):
+        clear = {name: '' for name in ('TRIAL_BOARD_QUEUE_CHANNEL_ID', 'TRIAL_BOARD_STAFF_CHANNEL_ID',
+                                       'TRIAL_BOARD_STAFF_ROLE_IDS', 'TRIAL_BOARD_VOLUNTEER_ROLE_IDS')}
+        with patch.dict(os.environ, {'TRIAL_BOARD_GUILD_ID': '1', **clear}):
+            with self.assertRaisesRegex(RuleError, 'has not been set up'):
+                Settings.load(self.engine)
+            for bad in (Settings(1, 100, 100, [300], [400]),        # same channel twice
+                        Settings(1, 100, 200, [300], [300]),        # one role doing both jobs
+                        Settings(1, 100, 200, [], [400]),
+                        Settings(1, 0, 200, [300], [400]),
+                        Settings(1, 100, 200, [300], [400], trial_days=61)):
+                with self.assertRaises(RuleError):
+                    bad.save(self.engine, 99)
+            self.assertIsNone(Settings.stored(self.engine))
+        with patch.dict(os.environ, {'TRIAL_BOARD_GUILD_ID': ''}):
+            with self.assertRaisesRegex(RuleError, 'TRIAL_BOARD_GUILD_ID'):
+                Settings.load(self.engine)
+
+    # ---- schema
+
+    def test_migrations_build_the_model_schema_and_reverse(self):
         metadata.drop_all(self.engine)
-        path = Path(__file__).resolve().parents[1] / 'migrations/versions/024_add_trial_board.py'
-        spec = importlib.util.spec_from_file_location('trial_migration', path)
-        migration = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(migration)
+        versions = Path(__file__).resolve().parents[1] / 'migrations/versions'
+
+        def load(name):
+            spec = importlib.util.spec_from_file_location(name.replace('.', '_'), versions / name)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        created, simplified = load('024_add_trial_board.py'), load('026_simplify_trial_board.py')
+        running, settings = load('027_trial_board_runs_by_default.py'), load('029_trial_board_settings.py')
+        verdicts = load('033_trial_verdicts.py')
+        # Alembic's column operations ignore the schema translation these tests
+        # isolate themselves with, so point those migrations at the test schema.
+        simplified.SCHEMA = running.SCHEMA = settings.SCHEMA = verdicts.SCHEMA = self.schema
+
+        def columns():
+            inspector = sa.inspect(self.base)
+            return {table: {c['name']: c['nullable'] for c in inspector.get_columns(table, schema=self.schema)}
+                    for table in inspector.get_table_names(schema=self.schema)}
         with self.engine.begin() as c:
             with Operations.context(MigrationContext.configure(c)):
-                migration.upgrade()
-            self.assertTrue(c.execute(sa.select(state.c.paused)).scalar_one())
+                created.upgrade()
+                simplified.upgrade()
+                self.assertTrue(c.execute(sa.select(state.c.paused)).scalar_one())
+                running.upgrade()
+                settings.upgrade()
+                verdicts.upgrade()
+            self.assertFalse(c.execute(sa.select(state.c.paused)).scalar_one())
+        migrated = columns()
+        expected = {t.name: {c.name: c.nullable for c in t.columns} for t in metadata.sorted_tables}
+        self.assertEqual(migrated, expected)
+        with self.engine.begin() as c:
             with Operations.context(MigrationContext.configure(c)):
-                migration.downgrade()
-        self.assertNotIn('trial_board_state', sa.inspect(self.base).get_table_names(schema=self.schema))
-
-    def test_dst_gaps_and_ambiguous_times_rejected(self):
-        before = int(datetime(2026, 10, 25, tzinfo=timezone.utc).timestamp())
-        with self.assertRaises(RuleError):
-            parse_windows('2026-11-01 01:10 / 2026-11-01 02:10', 'America/New_York', before)
-        with self.assertRaises(RuleError):
-            parse_windows(self.raw, 'Not/AZone', self.now)
-
-
-if __name__ == '__main__':
-    unittest.main()
+                verdicts.downgrade()
+                settings.downgrade()
+                running.downgrade()
+                simplified.downgrade()
+            c.execute(sa.select(sa.column('owner'), sa.column('windows'), sa.column('duration'))
+                      .select_from(sa.table('trial_board_trials', schema=self.schema)))
+            with Operations.context(MigrationContext.configure(c)):
+                created.downgrade()
+        self.assertEqual(columns(), {})

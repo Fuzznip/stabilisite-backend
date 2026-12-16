@@ -1,21 +1,64 @@
 """Trial rules and durable outbox, using the backend's PostgreSQL engine.
 
-Every write locks one state row. This serializes claims/overlap/capacity checks
-across backend processes, rather than relying on a bot's in-memory lock.
+A trial opens when an application is accepted. Board members attach themselves
+to it, arrange things with the trialist in the trial's Discord channel, and
+leave vouches for staff, who give the verdict. There is no scheduling here;
+the only clockwork is a few reminders and what follows a verdict.
+
+A verdict ends the trial at once and then plays out by itself:
+
+- declined: the trialist is told why in their channel and leaves the clan
+  straight away; a day later the channel is saved as a transcript and deleted.
+- accepted: the trialist is told they become a Quester when the trial period
+  ends. At the deadline (or at once, if it has passed) they are promoted, staff
+  are pinged to set the in-game rank, and a day after that the channel is
+  saved and deleted.
+- withdrawn: recorded and nothing more.
+
+Staff can undo an approval until the promotion happens, and a withdrawal at
+any time; the trial is open again and anyone already told is told it was a
+mistake. A failed trial cannot be undone: the trialist has left the clan.
+
+Every write locks one state row. This serializes checks across backend
+processes, rather than relying on a bot's in-memory lock.
 """
 from contextlib import contextmanager
 import json
+import logging
 import re
 import time
 import uuid
 import sqlalchemy as sa
-from models.trial_board import state, volunteers as V, trials as T, feedback as F, jobs as J, audit as A, requests as R
-from services.trial_board_windows import RuleError, parse_windows
+from models.trial_board import (
+    state, volunteers as V, trials as T, assignments as S, feedback as F, jobs as J, audit as A, requests as R)
+
+log = logging.getLogger(__name__)
+
+DAY = 86400
+OPEN = T.c.status.not_in(['closed', 'cancelled'])
+# Where each kind of message is delivered unless the job says otherwise.
+# `transcript` is the bot's own transcripts channel: `archive` saves the trial
+# channel there and then deletes it.
+DESTINATIONS = {'card': 'queue', 'welcome': 'trial', 'assigned': 'trial', 'left': 'trial',
+                'vouch': 'staff', 'staff': 'staff', 'verdict': 'trial', 'promoted': 'trial', 'undone': 'trial',
+                'archive': 'transcript'}
+# How long a trial channel stays open for closing words once its verdict has played out.
+CLOSING_WORDS = DAY
+
+
+class RuleError(ValueError):
+    pass
 
 
 class TrialBoard:
-    def __init__(self, engine, clock=time.time, shared_pool=True):
-        self.engine, self.clock, self.shared_pool = engine, clock, shared_pool
+    def __init__(self, engine, clock=time.time, quiet_days=3, vouch_days=7, closing_days=5, unclaimed_days=2,
+                 members=None):
+        """`members` carries out a verdict's rank changes (see
+        services.trial_board_members). Without it verdicts are recorded and
+        announced but nobody's rank or channel record changes."""
+        self.engine, self.clock, self.members = engine, clock, members
+        self.unclaimed = unclaimed_days * DAY
+        self.quiet, self.vouch_after, self.closing = quiet_days * DAY, vouch_days * DAY, closing_days * DAY
 
     def now(self):
         return int(self.clock())
@@ -32,18 +75,23 @@ class TrialBoard:
     def one(c, table, condition, required=True):
         row = c.execute(sa.select(table).where(condition)).mappings().first()
         if row is None and required:
-            raise RuleError('Trial, volunteer or delivery not found.')
+            raise RuleError('Trial, board member or delivery not found.')
         return dict(row) if row else None
 
     def row(self, c, trial):
-        return self.one(c, T, T.c.id == trial)
+        """A trial with the board members attached to it and who has vouched."""
+        t = self.one(c, T, T.c.id == trial)
+        t['volunteers'] = list(c.execute(
+            sa.select(S.c.user_id).where(S.c.trial == trial).order_by(S.c.created, S.c.user_id)).scalars())
+        t['vouches'] = list(c.execute(sa.select(F.c.author).where(F.c.trial == trial).order_by(F.c.id)).scalars())
+        return t
 
     def audit(self, c, actor, action, trial=None):
         c.execute(A.insert().values(actor=actor, action=action, trial=trial, created=self.now()))
 
     def require_running(self, c):
         if c.execute(sa.select(state.c.paused).where(state.c.id == 1)).scalar_one():
-            raise RuleError('Trial workflow is paused. Ask staff to review /board status.')
+            raise RuleError('The trial board is paused. Ask staff to resume it.')
 
     def paused(self):
         with self.engine.connect() as c:
@@ -54,39 +102,62 @@ class TrialBoard:
             c.execute(state.update().where(state.c.id == 1).values(paused=value))
             self.audit(c, actor, 'pause' if value else 'resume')
 
+    def problem(self):
+        """What the bot last said is stopping it from sending, or None."""
+        with self.engine.connect() as c:
+            return c.execute(sa.select(state.c.problem).where(state.c.id == 1)).scalar_one()
+
+    def report_problem(self, text):
+        """The bot found (or, with None, no longer has) a channel or configuration problem."""
+        if text is not None and (not isinstance(text, str) or not 1 <= len(text.strip()) <= 300):
+            raise RuleError('Describe the problem in 1–300 characters, or clear it.')
+        with self.tx() as c:
+            c.execute(state.update().where(state.c.id == 1).values(problem=text.strip() if text else None))
+
+    # ---- board membership: the Discord role is the source of truth
+
     def volunteer(self, user):
         with self.engine.connect() as c:
             return self.one(c, V, V.c.user_id == user, False)
 
-    def approve(self, user, board, capacity, actor):
-        if board not in ('normal', 'efficient') or type(capacity) is not int or not 1 <= capacity <= 5:
-            raise RuleError('Choose normal/efficient and a capacity of 1–5.')
-        with self.tx() as c:
-            values = dict(board=board, capacity=capacity, approved=True)
-            if self.one(c, V, V.c.user_id == user, False):
-                c.execute(V.update().where(V.c.user_id == user).values(**values))
-            else:
-                c.execute(V.insert().values(user_id=user, **values))
-            self.audit(c, actor, 'approve_volunteer')
+    def _apply_role(self, c, user, present):
+        v = self.one(c, V, V.c.user_id == user, False)
+        if present and v is None:
+            c.execute(V.insert().values(user_id=user, approved=True))
+        elif (v is not None) and v['approved'] != present:
+            c.execute(V.update().where(V.c.user_id == user).values(approved=present))
+        else:
+            return False
+        self.audit(c, None, 'role_granted' if present else 'role_removed')
+        return True
 
-    def disable(self, user, actor):
+    def sync_role(self, user, present):
+        """One member gained or lost the trial board role."""
         with self.tx() as c:
-            c.execute(V.update().where(V.c.user_id == user).values(approved=False, active=False))
-            self.audit(c, actor, 'disable_volunteer')
+            return self._apply_role(c, user, present)
 
-    def availability(self, user, windows, zone, active):
+    def sync_roles(self, users):
+        """Replace board membership with the full set of current role holders."""
+        holders = set(users)
         with self.tx() as c:
-            v = self.one(c, V, V.c.user_id == user)
-            if not v['approved']:
-                raise RuleError('Staff must approve you for the volunteer pool first.')
-            c.execute(V.update().where(V.c.user_id == user).values(windows=json.dumps(windows), zone=zone, active=active))
-            self.audit(c, user, 'volunteer_availability')
+            known = set(c.execute(sa.select(V.c.user_id).where(V.c.approved)).scalars())
+            changed = [self._apply_role(c, user, True) for user in sorted(holders)]
+            changed += [self._apply_role(c, user, False) for user in sorted(known - holders)]
+            return sum(changed)
 
-    def enqueue(self, c, t, kind, data=None, suffix=''):
-        key = f"{t['id']}:{t['revision']}:{kind}:{suffix}"
+    def _board_member(self, c, t, user):
+        v = self.one(c, V, V.c.user_id == user, False)
+        if user == t['applicant'] or not v or not v['approved']:
+            raise RuleError('Only trial board members can do that, and not on their own trial.')
+
+    # ---- trials
+
+    def enqueue(self, c, t, kind, data=None, suffix='', once=False):
+        """Queue a Discord message. `once` jobs survive later changes to the trial."""
+        key = f"{t['id']}:{kind}:{suffix}" if once else f"{t['id']}:{t['revision']}:{kind}:{suffix}"
         if c.execute(sa.select(J.c.id).where(J.c.dedupe == key)).first() is None:
             c.execute(J.insert().values(dedupe=key, trial=t['id'], revision=t['revision'],
-                                      kind=kind, data=json.dumps(data or {}), created=self.now()))
+                                        kind=kind, data=json.dumps(data or {}), created=self.now()))
 
     def get(self, trial):
         with self.engine.connect() as c:
@@ -94,10 +165,25 @@ class TrialBoard:
 
     def list(self, active=True):
         with self.engine.connect() as c:
-            query = sa.select(T).order_by(T.c.id.desc())
+            query = sa.select(T.c.id).order_by(T.c.deadline, T.c.id)
             if active:
-                query = query.where(T.c.status.not_in(['closed', 'cancelled']))
-            return [dict(r) for r in c.execute(query).mappings()]
+                query = query.where(OPEN)
+            return [self.row(c, ident) for ident in c.execute(query).scalars().all()]
+
+    def open_trial_for(self, applicant):
+        with self.engine.connect() as c:
+            found = c.execute(sa.select(T.c.id).where(T.c.applicant == applicant, OPEN)).scalar()
+        if found is None:
+            raise RuleError('They have no open trial. Ask staff to start one.')
+        return found
+
+    def last_closed_for(self, applicant):
+        with self.engine.connect() as c:
+            found = c.execute(sa.select(T.c.id).where(T.c.applicant == applicant, T.c.status == 'closed')
+                              .order_by(T.c.id.desc())).scalar()
+        if found is None:
+            raise RuleError('They have no closed trial.')
+        return found
 
     def changed(self, c, trial):
         c.execute(T.update().where(T.c.id == trial).values(revision=T.c.revision + 1))
@@ -105,189 +191,280 @@ class TrialBoard:
         self.enqueue(c, t, 'card')
         return t
 
-    def create(self, applicant, channel, board, duration, days, actor, external_key=None):
-        if board not in ('normal', 'efficient') or type(duration) is not int or not 30 <= duration <= 240 or not 1 <= days <= 30:
-            raise RuleError('Use normal/efficient, 30–240 minutes, and a 1–30 day trial window.')
+    def create(self, applicant, channel, days, actor, external_key=None, allow_paused=False):
+        if type(days) is not int or not 1 <= days <= 60:
+            raise RuleError('Use a trial length of 1–60 days.')
         with self.tx() as c:
             if external_key is not None:
                 if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', external_key):
                     raise RuleError('Use a stable request ID (1–100 simple characters).')
                 previous = self.one(c, R, R.c.request_key == external_key, False)
                 if previous:
-                    if (previous['applicant'], previous['channel'], previous['board'], previous['duration']) != (applicant, channel, board, duration):
+                    if (previous['applicant'], previous['channel']) != (applicant, channel):
                         raise RuleError('This request ID was already used with different details.')
                     return dict(self.row(c, previous['trial']), replayed=True)
-            self.require_running(c)
-            existing = c.execute(sa.select(T.c.id).where(T.c.applicant == applicant, T.c.status.not_in(['closed', 'cancelled']))).first()
-            if existing:
-                raise RuleError('This applicant already has an open trial. Use /trial status.')
-            ident = c.execute(T.insert().values(applicant=applicant, channel=channel, board=board,
-                duration=duration * 60, created=self.now(), deadline=self.now() + days * 86400).returning(T.c.id)).scalar_one()
+            if not allow_paused:
+                self.require_running(c)
+            if c.execute(sa.select(T.c.id).where(T.c.applicant == applicant, OPEN)).first():
+                raise RuleError('This member already has an open trial.')
+            ident = c.execute(T.insert().values(applicant=applicant, channel=channel, created=self.now(),
+                                               deadline=self.now() + days * DAY).returning(T.c.id)).scalar_one()
             t = self.row(c, ident)
             if external_key:
-                c.execute(R.insert().values(request_key=external_key, applicant=applicant, channel=channel,
-                                           board=board, duration=duration, trial=ident))
+                c.execute(R.insert().values(request_key=external_key, applicant=applicant, channel=channel, trial=ident))
             self.enqueue(c, t, 'card')
-            self.enqueue(c, t, 'application', {'event': 'availability'})
+            self.enqueue(c, t, 'welcome', once=True)
             self.audit(c, actor, 'start', ident)
             return dict(t, replayed=False)
 
-    def applicant_availability(self, trial, user, windows, zone):
+    def _open(self, c, trial):
+        t = self.row(c, trial)
+        if t['status'] in ('closed', 'cancelled'):
+            raise RuleError('This trial is already closed.')
+        return t
+
+    def join(self, trial, user):
+        """A board member says they will help; the trialist is told in their channel."""
         with self.tx() as c:
             self.require_running(c)
-            t = self.row(c, trial)
-            if user != t['applicant'] or t['status'] not in ('availability', 'open'):
-                raise RuleError('Only this applicant can edit availability on an unbooked trial.')
-            if not windows or any(e - s < t['duration'] or e > t['deadline'] for s, e in windows):
-                raise RuleError('Each window must fit the session and end before your trial deadline.')
-            c.execute(T.update().where(T.c.id == trial).values(windows=json.dumps(windows), zone=zone, status='open'))
-            self.changed(c, trial)
-            self.audit(c, user, 'applicant_availability', trial)
-
-    def load(self, c, user):
-        return c.execute(sa.select(sa.func.count()).select_from(T).where(T.c.owner == user, T.c.status.in_(['proposed', 'booked', 'review']))).scalar_one()
-
-    def slots(self, c, t, user):
-        v = self.one(c, V, V.c.user_id == user, False)
-        if not v or not v['approved'] or not v['active'] or user == t['applicant'] or self.load(c, user) >= v['capacity']:
-            return []
-        if not self.shared_pool and t['board'] == 'efficient' and v['board'] != 'efficient':
-            return []
-        conflicts = c.execute(sa.select(T.c.start, T.c.end).where(T.c.status.in_(['proposed', 'booked']),
-            sa.or_(T.c.owner.in_([user, t['applicant']]), T.c.applicant.in_([user, t['applicant']])), T.c.id != t['id'])).all()
-        result = set()
-        for a, b in json.loads(t['windows']):
-            for x, y in json.loads(v['windows']):
-                start, end = max(a, x, self.now() + 300), min(b, y, t['deadline'])
-                start = ((start + 899) // 900) * 900
-                while start + t['duration'] <= end:
-                    finish = start + t['duration']
-                    if not any(start < r.end and finish > r.start for r in conflicts):
-                        result.add((start, finish))
-                    start += 1800
-        return sorted(result)[:25]
-
-    def available_slots(self, trial, user):
-        with self.engine.connect() as c:
-            t = self.row(c, trial)
-            return self.slots(c, t, user) if t['status'] == 'open' else []
-
-    def propose(self, trial, user, start, revision):
-        with self.tx() as c:
-            self.require_running(c)
-            t = self.row(c, trial)
-            if t['status'] != 'open' or t['revision'] != revision:
-                raise RuleError('This trial changed. Open its latest card and choose again.')
-            chosen = next((s for s in self.slots(c, t, user) if s[0] == start), None)
-            if not chosen:
-                raise RuleError('That slot is no longer available. Refresh the trial card.')
-            c.execute(T.update().where(T.c.id == trial).values(owner=user, start=chosen[0], end=chosen[1],
-                proposal_expires=min(self.now() + 86400, start - 300), status='proposed'))
+            t = self._open(c, trial)
+            self._board_member(c, t, user)
+            if user in t['volunteers']:
+                raise RuleError('You are already on this trial.')
+            c.execute(S.insert().values(trial=trial, user_id=user, created=self.now()))
+            # A new volunteer restarts the quiet clock: they have a few days to say hello.
+            c.execute(T.update().where(T.c.id == trial).values(last_activity=self.now()))
             t = self.changed(c, trial)
-            self.enqueue(c, t, 'application', {'event': 'confirm'})
-            self.enqueue(c, t, 'owner', {'event': 'waiting'})
-            self.audit(c, user, 'propose', trial)
+            self.enqueue(c, t, 'assigned', {'user': user}, str(user))
+            self.audit(c, user, 'join', trial)
             return t
 
-    def confirm(self, trial, user, revision):
+    def leave(self, trial, user):
         with self.tx() as c:
             self.require_running(c)
-            t = self.row(c, trial)
-            if user != t['applicant'] or t['status'] != 'proposed' or revision != t['revision']:
-                raise RuleError('Only the applicant can confirm the current proposal.')
-            v = self.one(c, V, V.c.user_id == t['owner'], False)
-            if not v or not v['approved'] or not v['active'] or t['proposal_expires'] <= self.now():
-                raise RuleError('The proposal expired or the volunteer is unavailable. Ask staff to reopen it.')
-            c.execute(T.update().where(T.c.id == trial).values(status='booked'))
+            t = self._open(c, trial)
+            if user not in t['volunteers']:
+                raise RuleError('You are not on this trial.')
+            c.execute(S.delete().where(S.c.trial == trial, S.c.user_id == user))
             t = self.changed(c, trial)
-            self.enqueue(c, t, 'application', {'event': 'booked'})
-            self.enqueue(c, t, 'owner', {'event': 'booked'})
-            self.audit(c, user, 'confirm', trial)
+            self.enqueue(c, t, 'left', {'user': user}, str(user))
+            self.audit(c, user, 'leave', trial)
             return t
 
-    def reopen(self, trial, user, staff=False, revision=None):
-        with self.tx() as c:
-            self.require_running(c)
-            t = self.row(c, trial)
-            if not staff and user not in (t['applicant'], t['owner']):
-                raise RuleError('Only the applicant, assigned volunteer or staff can reschedule.')
-            if t['status'] in ('closed', 'cancelled') or (revision is not None and revision != t['revision']):
-                raise RuleError('This trial changed or is closed. Refresh its status.')
-            previous = t['owner']
-            c.execute(T.update().where(T.c.id == trial).values(owner=None, start=None, end=None,
-                proposal_expires=None, status='availability', windows='[]'))
-            t = self.changed(c, trial)
-            self.enqueue(c, t, 'application', {'event': 'availability'})
-            if previous:
-                self.enqueue(c, t, 'owner', {'event': 'rescheduled', 'user': previous})
-            self.audit(c, user, 'reopen', trial)
-
-    def feedback(self, trial, user, recommendation, notes):
+    @staticmethod
+    def _check_vouch(recommendation, notes):
         if recommendation not in ('recommend', 'more_time', 'concern') or not isinstance(notes, str) or not 5 <= len(notes.strip()) <= 1800:
             raise RuleError('Choose recommend/more_time/concern and write 5–1800 characters.')
+
+    def vouch(self, trial, user, recommendation, notes):
+        """A board member's private note to staff. Vouching also counts them as a volunteer."""
+        self._check_vouch(recommendation, notes)
         with self.tx() as c:
             self.require_running(c)
-            t = self.row(c, trial)
-            v = self.one(c, V, V.c.user_id == user, False)
-            if user != t['owner'] or not v or not v['approved'] or t['status'] not in ('booked', 'review') or self.now() < t['start']:
-                raise RuleError('Only the approved assigned volunteer can submit feedback after the session starts.')
-            if c.execute(sa.select(F.c.id).where(F.c.trial == trial, F.c.author == user)).first():
-                raise RuleError('Feedback already submitted. Ask staff if a correction is needed.')
+            t = self._open(c, trial)
+            self._board_member(c, t, user)
+            if user in t['vouches']:
+                raise RuleError('You already vouched on this trial. Edit it on the website instead.')
+            if user not in t['volunteers']:
+                # They played together without announcing it first; no channel message needed.
+                c.execute(S.insert().values(trial=trial, user_id=user, created=self.now()))
             ident = c.execute(F.insert().values(trial=trial, author=user, recommendation=recommendation,
                 notes=notes.strip(), created=self.now()).returning(F.c.id)).scalar_one()
-            c.execute(T.update().where(T.c.id == trial).values(status='review'))
             t = self.changed(c, trial)
-            self.enqueue(c, t, 'feedback', {'feedback': ident})
-            self.audit(c, user, 'feedback', trial)
+            self.enqueue(c, t, 'vouch', {'feedback': ident}, str(ident), once=True)
+            self.audit(c, user, 'vouch', trial)
+            return t
 
-    def close(self, trial, actor, outcome):
+    def edit_vouch(self, trial, user, recommendation, notes):
+        """A board member changes their own vouch while the trial is open. Staff are shown
+        the new version, unless the original has not been posted yet (it is read at send time)."""
+        self._check_vouch(recommendation, notes)
+        with self.tx() as c:
+            self.require_running(c)
+            t = self._open(c, trial)
+            self._board_member(c, t, user)
+            ident = c.execute(sa.select(F.c.id).where(F.c.trial == trial, F.c.author == user)).scalar()
+            if ident is None:
+                raise RuleError('You have not vouched on this trial yet.')
+            c.execute(F.update().where(F.c.id == ident).values(recommendation=recommendation, notes=notes.strip()))
+            t = self.changed(c, trial)
+            waiting = c.execute(sa.select(J.c.data).where(
+                J.c.trial == trial, J.c.kind == 'vouch', J.c.status == 'pending')).scalars()
+            if not any(json.loads(data)['feedback'] == ident for data in waiting):
+                self.enqueue(c, t, 'vouch', {'feedback': ident, 'edited': True}, f"{ident}:{t['revision']}", once=True)
+            self.audit(c, user, 'edit_vouch', trial)
+            return t
+
+    def vouches(self, trial, author=None):
+        """Vouches on a trial with their notes; pass `author` for just that member's own."""
+        query = sa.select(F).where(F.c.trial == trial)
+        if author is not None:
+            query = query.where(F.c.author == author)
+        with self.engine.connect() as c:
+            return [dict(r) for r in c.execute(query.order_by(F.c.id)).mappings()]
+
+    def close(self, trial, actor, outcome, reason=None):
+        """Staff's verdict. Ends the trial now; see the module docstring for what follows."""
         if outcome not in ('accepted', 'declined', 'withdrawn'):
             raise RuleError('Choose accepted, declined or withdrawn.')
+        if reason is not None and not isinstance(reason, str):
+            raise RuleError('The reason must be text.')
+        reason = (reason or '').strip()
+        if len(reason) > 1000 or (outcome == 'declined' and len(reason) < 5):
+            raise RuleError('Say why the trial failed in 5–1000 characters. The trialist is shown this.')
+        with self.tx() as c:
+            self.require_running(c)
+            self._open(c, trial)
+            now = self.now()
+            values = dict(status='closed', outcome=outcome, reason=reason or None, closed_at=now)
+            if outcome == 'declined':
+                values.update(membership='remove', archive_at=now + CLOSING_WORDS)
+            elif outcome == 'accepted':
+                # The channel's last day starts once they have been promoted.
+                values.update(membership='promote')
+            c.execute(T.update().where(T.c.id == trial).values(**values))
+            t = self.changed(c, trial)
+            # Keyed by revision: a verdict that was taken back can be given again.
+            if outcome != 'withdrawn':
+                self.enqueue(c, t, 'verdict', suffix=f"verdict:{t['revision']}", once=True)
+            self.enqueue(c, t, 'staff', {'event': 'closed'}, f"closed:{t['revision']}", once=True)
+            self.audit(c, actor, 'close:' + outcome, trial)
+        self.settle()
+        return self.get(trial)
+
+    @staticmethod
+    def undoable(t):
+        """A verdict can be taken back only while nothing it set in motion has happened:
+        approved but not yet promoted, or withdrawn. A failed trialist is already out of the clan."""
+        return t['status'] == 'closed' and (
+            t['outcome'] == 'withdrawn' or (t['outcome'] == 'accepted' and t['membership'] == 'promote'))
+
+    def undo(self, trial, actor):
+        """Staff gave a verdict by mistake. The trial is open again as if it had not been given."""
         with self.tx() as c:
             self.require_running(c)
             t = self.row(c, trial)
-            if t['status'] in ('closed', 'cancelled'):
-                raise RuleError('Trial is already closed.')
-            c.execute(T.update().where(T.c.id == trial).values(status='closed', outcome=outcome))
+            if not self.undoable(t):
+                raise RuleError('Only an approval whose promotion has not happened yet, or a withdrawal, can be undone.')
+            if c.execute(sa.select(T.c.id).where(T.c.applicant == t['applicant'], OPEN)).first():
+                raise RuleError('This member already has another open trial.')
+            # What the verdict queued: drop what has not gone out, correct what has.
+            told = {'verdict': False, 'staff': False}
+            for job in c.execute(sa.select(J.c.id, J.c.kind, J.c.status).where(
+                    J.c.trial == trial, J.c.kind.in_(list(told)), J.c.created >= t['closed_at'])).all():
+                if job.status == 'pending':
+                    c.execute(J.update().where(J.c.id == job.id).values(status='cancelled'))
+                elif job.status != 'cancelled':
+                    told[job.kind] = True
+            c.execute(T.update().where(T.c.id == trial).values(
+                status='open', outcome=None, reason=None, closed_at=None, membership=None))
             t = self.changed(c, trial)
-            self.enqueue(c, t, 'staff', {'event': 'closed'})
-            self.audit(c, actor, 'close:' + outcome, trial)
+            if told['verdict']:
+                self.enqueue(c, t, 'undone', suffix=f"undone:{t['revision']}", once=True)
+            if told['staff']:
+                self.enqueue(c, t, 'staff', {'event': 'undone'}, f"undone:{t['revision']}", once=True)
+            self.audit(c, actor, 'undo', trial)
+            return t
 
-    def tick(self, offer_limit=3):
+    # ---- what a verdict still owes
+
+    def settle(self):
+        """Carry out the rank changes that have come due. Safe to call as often as you like.
+
+        Each change is made under the state lock, so two callers (the bot's
+        poll and someone loading the Trials page) cannot both act on one trial.
+        A failure is logged and tried again on the next call; both changes are
+        idempotent.
+        """
+        if self.members is None:
+            return
+        now = self.now()
+        with self.engine.connect() as c:
+            if c.execute(sa.select(state.c.paused).where(state.c.id == 1)).scalar_one():
+                return
+            due = c.execute(sa.select(T.c.id, T.c.applicant, T.c.membership).where(
+                T.c.status == 'closed', T.c.membership.is_not(None),
+                sa.or_(T.c.membership == 'remove', T.c.deadline <= now)).order_by(T.c.id)).all()
+        for trial, applicant, change in due:
+            try:
+                self._settle(trial, applicant, change)
+            except Exception as error:
+                log.error('Rank change after trial %s failed (%s); it will be tried again', trial, type(error).__name__)
+
+    def _settle(self, trial, applicant, change):
+        with self.tx() as c:
+            t = self.row(c, trial)
+            if t['membership'] != change:
+                return   # another caller got there first
+            done = bool(self.members.remove(applicant) if change == 'remove' else self.members.promote(applicant))
+            values = dict(membership=None)
+            if change == 'promote':
+                values['archive_at'] = self.now() + CLOSING_WORDS
+            c.execute(T.update().where(T.c.id == trial).values(**values))
+            if change == 'promote':
+                if done:
+                    self.enqueue(c, t, 'promoted', suffix='promoted', once=True)
+                # Not done: they left or changed rank since the verdict. Staff are told either way.
+                self.enqueue(c, t, 'staff', {'event': 'promoted' if done else 'not_promoted'}, 'promoted', once=True)
+            self.audit(c, None, f"{change}:{'done' if done else 'skipped'}", trial)
+
+    # ---- activity and reminders
+
+    def channels(self):
+        """Trial channels the bot should watch for conversation."""
+        with self.engine.connect() as c:
+            return list(c.execute(sa.select(T.c.channel).where(OPEN, T.c.channel.is_not(None))).scalars())
+
+    def activity(self, channel):
+        """Someone wrote in a trial channel. Returns False for channels with no open trial."""
+        with self.engine.begin() as c:
+            return c.execute(T.update().where(T.c.channel == channel, OPEN)
+                             .values(last_activity=self.now())).rowcount > 0
+
+    def tick(self):
+        """Queue the reminders that have come due. Safe to call as often as you like."""
         with self.tx() as c:
             if c.execute(sa.select(state.c.paused).where(state.c.id == 1)).scalar_one():
                 return
             now = self.now()
             c.execute(J.update().where(J.c.status == 'sending', J.c.claimed_at < now - 240).values(
                 status='uncertain', error='Delivery lease expired; inspect Discord before retrying'))
-            for row in c.execute(sa.select(T).where(T.c.status.not_in(['closed', 'cancelled']))).mappings().all():
-                t = dict(row)
-                if t['status'] == 'proposed' and t['proposal_expires'] <= now:
-                    c.execute(T.update().where(T.c.id == t['id']).values(status='open', owner=None, start=None, end=None, proposal_expires=None))
-                    t = self.changed(c, t['id'])
-                    self.enqueue(c, t, 'application', {'event': 'expired'})
+            for ident in c.execute(sa.select(T.c.id).where(OPEN)).scalars().all():
+                t = self.row(c, ident)
+                in_channel = 'trial' if t['channel'] else 'queue'
                 if now >= t['deadline']:
-                    self.enqueue(c, t, 'staff', {'event': 'deadline'})
+                    self.enqueue(c, t, 'staff', {'event': 'deadline'}, 'deadline', once=True)
                     continue
-                if t['status'] == 'open':
-                    eligible = [(self.load(c, v['user_id']), v['offered'], v['user_id'])
-                        for v in c.execute(sa.select(V).where(V.c.approved, V.c.active)).mappings().all()
-                        if self.slots(c, t, v['user_id'])]
-                    users = [v[2] for v in sorted(eligible)[:offer_limit]]
-                    if users:
-                        self.enqueue(c, t, 'offer', {'users': users})
-                    if now - t['created'] >= 86400:
-                        self.enqueue(c, t, 'staff', {'event': 'unclaimed'})
-                if t['status'] == 'availability' and now - t['created'] >= 86400:
-                    self.enqueue(c, t, 'staff', {'event': 'availability_missing'})
-                if t['status'] == 'booked':
-                    for label, before in [('day', 86400), ('hour', 3600)]:
-                        upper = t['start'] - 3600 if label == 'day' else t['start']
-                        if t['start'] - before <= now < upper:
-                            self.enqueue(c, t, 'reminder', {'event': label}, label)
-                            self.enqueue(c, t, 'owner', {'event': 'reminder'}, label)
-                    if now >= t['end'] + 3600:
-                        self.enqueue(c, t, 'staff', {'event': 'feedback_due'})
+                if now >= t['deadline'] - self.closing:
+                    self.enqueue(c, t, 'nudge', {'event': 'closing', 'dest': in_channel}, 'closing', once=True)
+                if t['vouches']:
+                    continue  # the board has done its part; staff decide from here
+                if now >= t['created'] + self.vouch_after:
+                    self.enqueue(c, t, 'nudge', {'event': 'week', 'dest': in_channel}, 'week', once=True)
+                if not t['volunteers']:
+                    # Nobody has picked it up: ping the board, once per time it sits unclaimed.
+                    left = c.execute(sa.select(sa.func.max(A.c.created)).where(
+                        A.c.trial == ident, A.c.action == 'leave')).scalar()
+                    since = max(t['created'], left or 0)
+                    if now - since >= self.unclaimed:
+                        self.enqueue(c, t, 'nudge', {'event': 'unclaimed', 'dest': 'queue'},
+                                     f'unclaimed:{since}', once=True)
+                    continue
+                # Quiet: nobody has written since a volunteer joined or the last message.
+                # One reminder per silence; it re-arms once someone talks again.
+                since = max(t['created'], t['last_activity'] or 0)
+                if now - since >= self.quiet and (t['nudged'] or 0) < since:
+                    self.enqueue(c, t, 'nudge', {'event': 'quiet', 'dest': in_channel}, f'quiet:{since}', once=True)
+                    c.execute(T.update().where(T.c.id == ident).values(nudged=now))
+            # Closed trials whose day for closing words is over: save and delete the channel.
+            for ident in c.execute(sa.select(T.c.id).where(T.c.status == 'closed', T.c.archive_at <= now)).scalars().all():
+                t = self.row(c, ident)
+                if t['channel']:
+                    self.enqueue(c, t, 'archive', suffix='archive', once=True)
+                c.execute(T.update().where(T.c.id == ident).values(archive_at=None))
+        self.settle()
+
+    # ---- delivery worker
 
     def acquire_worker(self, owner):
         with self.tx() as c:
@@ -307,11 +484,11 @@ class TrialBoard:
             blocked = sa.select(J.c.trial).where(J.c.status.in_(['sending', 'uncertain', 'failed']))
             for row in c.execute(sa.select(J).where(J.c.status == 'pending', J.c.trial.not_in(blocked)).order_by(J.c.id)).mappings().all():
                 job = dict(row)
-                t, data = self.row(c, job['trial']), json.loads(job['data'])
-                reminder = job['kind'] == 'reminder' or (job['kind'] == 'owner' and data.get('event') == 'reminder')
-                if ((job['kind'] != 'feedback' and job['revision'] != t['revision']) or
-                    (reminder and (not t['start'] or self.now() >= t['start'])) or
-                    (job['kind'] in ('offer', 'application') and self.now() >= t['deadline'])):
+                t = self.one(c, T, T.c.id == job['trial'])
+                closed = t['status'] in ('closed', 'cancelled')
+                stale_card = job['kind'] == 'card' and job['revision'] != t['revision']
+                pointless = closed and job['kind'] in ('welcome', 'assigned', 'nudge')
+                if stale_card or pointless:
                     c.execute(J.update().where(J.c.id == job['id']).values(status='cancelled'))
                     continue
                 token = str(uuid.uuid4())
@@ -320,12 +497,13 @@ class TrialBoard:
             return None
 
     def finish_job(self, job, status, message=None, channel=None, error=None, reconciliation=False):
-        if status not in ('sent', 'failed', 'uncertain', 'pending'):
+        if status not in ('sent', 'failed', 'uncertain', 'pending', 'cancelled'):
             raise RuleError('Invalid delivery result.')
         with self.tx() as c:
             current = self.one(c, J, J.c.id == job['id'])
             if reconciliation:
-                if current['status'] not in ('failed', 'uncertain') or status not in ('pending', 'sent'):
+                # Staff settle it: send again, record where it landed, or drop it.
+                if current['status'] not in ('failed', 'uncertain') or status not in ('pending', 'sent', 'cancelled'):
                     raise RuleError('Only unresolved deliveries can be reconciled.')
             elif current['status'] != 'sending' or not job.get('claim_token') or job['claim_token'] != current['claim_token']:
                 # Idempotent acknowledgement after a lost HTTP response.
@@ -335,8 +513,16 @@ class TrialBoard:
             c.execute(J.update().where(J.c.id == job['id']).values(status=status, message=message, channel=channel, error=error))
             if status == 'sent' and current['kind'] == 'card':
                 c.execute(T.update().where(T.c.id == current['trial']).values(card=message))
-            if status == 'sent' and current['kind'] == 'offer':
-                c.execute(V.update().where(V.c.user_id.in_(json.loads(current['data'])['users'])).values(offered=self.now()))
+            archived = None
+            # Sent: saved and deleted. Cancelled by the bot: it found the channel already deleted.
+            if current['kind'] == 'archive' and (status == 'sent' or (status == 'cancelled' and not reconciliation)):
+                archived = c.execute(sa.select(T.c.channel).where(T.c.id == current['trial'])).scalar()
+        if archived and self.members is not None:
+            # The channel is gone; a later application must be given a new one.
+            try:
+                self.members.channel_closed(archived)
+            except Exception as error:
+                log.error('Could not forget a deleted trial channel (%s)', type(error).__name__)
 
     def job(self, ident):
         with self.engine.connect() as c:
@@ -344,12 +530,11 @@ class TrialBoard:
 
     def issues(self):
         with self.engine.connect() as c:
-            return [dict(r) for r in c.execute(sa.select(J.c.id, J.c.trial, J.c.kind, J.c.status).where(J.c.status.in_(['uncertain', 'failed'])).order_by(J.c.id)).mappings()]
+            return [dict(r) for r in c.execute(
+                sa.select(J.c.id, J.c.trial, J.c.kind, J.c.status, T.c.applicant)
+                .join(T, T.c.id == J.c.trial)
+                .where(J.c.status.in_(['uncertain', 'failed'])).order_by(J.c.id)).mappings()]
 
     def feedback_record(self, ident):
         with self.engine.connect() as c:
             return self.one(c, F, F.c.id == ident)
-
-    def views(self):
-        with self.engine.connect() as c:
-            return [dict(r) for r in c.execute(sa.select(J.c.trial, J.c.revision, J.c.kind).distinct().where(J.c.status == 'sent', J.c.kind.in_(['card', 'application']))).mappings()]

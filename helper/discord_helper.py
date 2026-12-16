@@ -8,7 +8,7 @@ from datetime import datetime
 load_dotenv()
 
 def send_discord_dm(user_id: str, message: str) -> bool:
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -34,7 +34,7 @@ def set_discord_nickname(user_id: str, nickname: str) -> bool:
     Returns:
         True if the nickname was set successfully, False otherwise
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -65,7 +65,7 @@ def create_discord_role(role_name: str, color: str = None) -> Optional[str]:
     Returns:
         The ID of the created role on success, None on failure
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -106,7 +106,7 @@ def create_discord_text_channel(
     Returns:
         The ID of the created channel on success, None on failure
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -131,7 +131,11 @@ def create_discord_text_channel(
         logging.error(f"Failed to create Discord text channel: {str(e)}")
         return None
 
-def send_discord_channel_message(
+def send_discord_channel_message(message: str, **kwargs) -> bool:
+    """Posts a message in a Discord channel. See post_discord_channel_message for the arguments."""
+    return post_discord_channel_message(message, **kwargs) is not None
+
+def post_discord_channel_message(
     message: str,
     channel_id: Optional[str] = None,
     channel_name: Optional[str] = None,
@@ -139,16 +143,18 @@ def send_discord_channel_message(
     mention_roles: List[str] = None,
     create_roles: List[str] = None,
     mention_users: List[str] = None
-) -> bool:
+) -> Optional[Dict[str, Any]]:
     """
     Posts a message in a Discord channel, pinging the given roles.
 
     Target the channel by `channel_id`, or by `channel_name` within `category`.
     A named channel that doesn't exist yet is created, visible only to `create_roles`.
     `<@id>` mentions in the message only ping the users listed in `mention_users`.
+
+    Returns the bot's response (`channel_id`, `message_id`) when the message was sent, None otherwise.
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
-        return False
+    if not discord_sync_enabled():
+        return None
 
     url = os.getenv("DISCORD_BOT_API") + "/channels/send-message"
     json_data = {
@@ -165,9 +171,29 @@ def send_discord_channel_message(
     try:
         response = requests.post(url, json=json_data, timeout=10)
         response.raise_for_status()
+        return response.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logging.error(f"Failed to send Discord channel message: {str(e)}")
+        return None
+
+def delete_discord_channel_message(channel_id: str, message_id: str) -> bool:
+    """Deletes a message from a Discord text channel. An already-deleted message counts as success (bot side)."""
+    if not discord_sync_enabled():
+        return False
+
+    url = os.getenv("DISCORD_BOT_API") + "/channels/delete-message"
+    json_data = {
+        "channel_id": channel_id,
+        "message_id": message_id,
+        "token": os.getenv("DISCORD_BOT_API_TOKEN")
+    }
+
+    try:
+        response = requests.post(url, json=json_data, timeout=10)
+        response.raise_for_status()
         return True
     except requests.exceptions.RequestException as e:
-        logging.error(f"Failed to send Discord channel message: {str(e)}")
+        logging.error(f"Failed to delete Discord channel message: {str(e)}")
         return False
 
 def add_discord_channel_member(
@@ -181,7 +207,7 @@ def add_discord_channel_member(
 
     Target the channel by `channel_id`, or by `channel_name` within `category`.
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
 
     url = os.getenv("DISCORD_BOT_API") + "/channels/add-member"
@@ -216,7 +242,7 @@ def create_discord_voice_channel(
     Returns:
         The ID of the created channel on success, None on failure
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -249,7 +275,7 @@ def get_event_category_id() -> Optional[str]:
     Returns:
         The ID of the events category if found, None otherwise
     """
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") != "production":
+    if not discord_sync_enabled():
         return False
     
     token = os.getenv("DISCORD_BOT_API_TOKEN")
@@ -273,9 +299,14 @@ def get_event_category_id() -> Optional[str]:
         return None
 
 
+# Railway environments that have their own bot deployment (staging talks to the
+# staging bot in the test server). PR environments and local runs have none.
+DISCORD_SYNC_ENVIRONMENTS = ("production", "staging")
+
+
 def discord_sync_enabled() -> bool:
-    """Bot calls only happen in production; elsewhere every helper is a no-op."""
-    return os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") == "production"
+    """Bot calls only happen where a bot is deployed; elsewhere every helper is a no-op."""
+    return os.getenv("RAILWAY_ENVIRONMENT_NAME", "local") in DISCORD_SYNC_ENVIRONMENTS
 
 
 def list_discord_channels() -> Optional[List[Dict[str, Any]]]:
@@ -291,6 +322,21 @@ def list_discord_channels() -> Optional[List[Dict[str, Any]]]:
         return response.json().get("channels")
     except requests.exceptions.RequestException as e:
         logging.error(f"Failed to list Discord channels: {str(e)}")
+        return None
+
+
+def list_discord_roles() -> Optional[List[Dict[str, Any]]]:
+    """The server's assignable roles, highest first. None when the bot can't be asked."""
+    if not discord_sync_enabled():
+        return None
+
+    url = os.getenv("DISCORD_BOT_API") + "/roles"
+    try:
+        response = requests.get(url, params={"token": os.getenv("DISCORD_BOT_API_TOKEN")}, timeout=10)
+        response.raise_for_status()
+        return response.json().get("roles")
+    except requests.exceptions.RequestException as e:
+        logging.error(f"Failed to list Discord roles: {str(e)}")
         return None
 
 
