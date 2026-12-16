@@ -173,6 +173,40 @@ def test_client_cannot_set_review_fields(client, hiscores):
     assert body["meets_requirements"] is False
 
 
+@pytest.fixture
+def discord_membership(monkeypatch):
+    """Turns on the Discord membership check; set state["in_server"] to True, False, or None (bot unreachable)."""
+    state = {"in_server": True}
+    monkeypatch.setattr(endpoints, "discord_sync_enabled", lambda: True)
+    monkeypatch.setattr(endpoints, "is_discord_server_member", lambda user_id: state["in_server"])
+    return state
+
+
+def test_applicant_not_in_the_discord_server_is_turned_away(client, hiscores, discord_membership):
+    discord_membership["in_server"] = False
+
+    response = apply(client)
+
+    assert response.status_code == 400
+    assert b"not in the Discord server" in response.data
+    assert ClanApplications.query.count() == 0
+    assert Users.query.filter_by(discord_id=APPLICANT).first() is None
+
+
+def test_application_is_held_back_when_discord_membership_cannot_be_checked(client, hiscores, discord_membership):
+    discord_membership["in_server"] = None
+
+    assert apply(client).status_code == 503
+    assert ClanApplications.query.count() == 0
+
+
+def test_applicant_in_the_discord_server_can_apply(client, hiscores, discord_membership):
+    response = apply(client)
+
+    assert response.status_code == 200
+    assert response.get_json(force=True)["status"] == "Pending"
+
+
 def test_rejected_applicant_is_told_why(client, hiscores, monkeypatch):
     sent = []
     monkeypatch.setattr("helper.application_notifications.send_discord_dm",
