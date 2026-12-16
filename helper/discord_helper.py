@@ -325,6 +325,21 @@ def list_discord_channels() -> Optional[List[Dict[str, Any]]]:
         return None
 
 
+def is_discord_server_member(user_id: str) -> Optional[bool]:
+    """Whether the user is in the clan's Discord server. None when the bot can't be asked."""
+    if not discord_sync_enabled():
+        return None
+
+    url = os.getenv("DISCORD_BOT_API") + f"/members/{user_id}"
+    try:
+        response = requests.get(url, params={"token": os.getenv("DISCORD_BOT_API_TOKEN")}, timeout=10)
+        response.raise_for_status()
+        return bool(response.json()["in_guild"])
+    except (requests.exceptions.RequestException, ValueError, KeyError) as e:
+        logging.error(f"Failed to check Discord membership for {user_id}: {str(e)}")
+        return None
+
+
 def list_discord_roles() -> Optional[List[Dict[str, Any]]]:
     """The server's assignable roles, highest first. None when the bot can't be asked."""
     if not discord_sync_enabled():

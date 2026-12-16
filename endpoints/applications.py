@@ -2,7 +2,7 @@ from app import app, db
 from helper.helpers import ModelEncoder
 from helper.time_utils import parse_time_to_seconds
 from helper.set_discord_role import *
-from helper.discord_helper import create_discord_text_channel, set_discord_nickname, send_discord_dm, discord_sync_enabled
+from helper.discord_helper import create_discord_text_channel, set_discord_nickname, send_discord_dm, discord_sync_enabled, is_discord_server_member
 from flask import request
 from models.models import ClanApplications, Users, RaidTierApplication, RaidTiers, RaidTierLog, ClanRanks, RankApplications
 from models.models import DiaryApplications, DiaryTasks, ClanPointsLog, DiaryCompletionLog
@@ -126,6 +126,15 @@ def create_application():
             days = _days_since(application.verdict_timestamp)
             if application.meets_requirements is not False and days is not None and days < REAPPLY_COOLDOWN_DAYS:
                 return "User has been rejected less than 30 days ago", 400
+
+    # Applicants must already be in the Discord server: review happens in an
+    # application channel there. Where no bot is deployed there is nothing to ask.
+    if discord_sync_enabled():
+        in_server = is_discord_server_member(user_id)
+        if in_server is None:
+            return "Could not check Discord server membership", 503
+        if not in_server:
+            return "User is not in the Discord server", 400
 
     if not reuse:
         application = ClanApplications(user_id=user_id)
