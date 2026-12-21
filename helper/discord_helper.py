@@ -22,14 +22,15 @@ def search_discord_inviters(discord_id: str, query: str) -> Optional[list]:
         return None
 
 
-def verify_discord_member(discord_id: str, rsn: Optional[str], mode: str, friend=None) -> dict:
+def verify_discord_member(discord_id: str, rsn: Optional[str], mode: str, friend=None, channel=None) -> dict:
     url = os.getenv("DISCORD_BOT_API")
     token = os.getenv("DISCORD_BOT_API_TOKEN")
     if not discord_sync_enabled() or not url or not token:
         return {}
     try:
-        response = requests.post(f"{url}/{discord_id}/verify",
-                                 json={"rsn": rsn, "token": token, "mode": mode, "friend": friend}, timeout=12)
+        response = requests.post(f"{url}/{discord_id}/verify", json={
+            "rsn": rsn, "token": token, "mode": mode, "friend": friend, "channel": channel,
+        }, timeout=12)
         response.raise_for_status()
         result = response.json()
         return result if isinstance(result, dict) else {}
