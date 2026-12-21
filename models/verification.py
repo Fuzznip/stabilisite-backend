@@ -13,3 +13,5 @@ class Attempt(db.Model):
     referrer = db.Column(db.String)
     channel = db.Column(db.String, unique=True)
     expires = db.Column(db.DateTime(timezone=True))
+    searches = db.Column(db.Integer, server_default="0", nullable=False)
+    lookups = db.Column(db.Integer, server_default="0", nullable=False)
