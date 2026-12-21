@@ -7,6 +7,21 @@ from datetime import datetime
 
 load_dotenv()
 
+
+def verify_discord_member(discord_id: str, rsn: str, mode: str, friend=None) -> dict:
+    url = os.getenv("DISCORD_BOT_API")
+    token = os.getenv("DISCORD_BOT_API_TOKEN")
+    if not discord_sync_enabled() or not url or not token:
+        return {}
+    try:
+        response = requests.post(f"{url}/{discord_id}/verify",
+                                 json={"rsn": rsn, "token": token, "mode": mode, "friend": friend}, timeout=12)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return {}
+
 def send_discord_dm(user_id: str, message: str) -> bool:
     if not discord_sync_enabled():
         return False
