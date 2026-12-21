@@ -11,7 +11,7 @@ from sqlalchemy import func, text
 
 from app import API_KEYS, app, db
 from helper.clan_requirements import fetch_skill_levels, clan_requirements, TOTAL_LEVEL
-from helper.discord_helper import verify_discord_member
+from helper.discord_helper import search_discord_inviters, verify_discord_member
 from models.models import Users
 from models.verification import Attempt
 
@@ -95,74 +95,133 @@ def verify_join():
     if attempt is None:
         return {"error": "Too many attempts. Try again in an hour."}, 429
 
-    def fail(status, message, code=400):
-        attempt.status = status
-        db.session.commit()
-        return {"error": message}, code
-
     token = data.get("token", "")
     if not 0 < len(token) <= 2048 or not check_turnstile(token, uid):
-        return fail("challenge failed", "The security check failed or expired. Please try again.")
-    rsn = data.get("rsn", "").strip()
-    if not re.fullmatch("[a-zA-Z0-9 _-]{1,12}", rsn):
-        return fail("invalid name", "Check your RuneScape name.")
-    levels = fetch_skill_levels(rsn)
-    attempt.rsn = rsn
-    if not levels or not levels.get("Overall"):
-        return fail("hiscores", "Couldn’t find that name on the OSRS Hiscores. Check it or try again later.")
+        attempt.status = "challenge failed"
+        db.session.commit()
+        return {"error": "The security check failed or expired. Please try again."}, 400
+    # Keep the previous site's first-step input during the rolling deployment.
+    attempt.rsn = data.get("rsn", "").strip()[:12] or None
     attempt.status = "checked"
     db.session.commit()
-    return {"attempt": attempt.id, "total": levels["Overall"], "minimum": clan_requirements()[TOTAL_LEVEL]}
+    return {"attempt": attempt.id}
+
+
+def checked_attempt(data):
+    if not API_KEYS or not isinstance(data, dict) or type(data.get("attempt")) is not int:
+        return None
+    uid = data.get("discord_id")
+    if not isinstance(uid, str) or not re.fullmatch("[0-9]{15,20}", uid):
+        return None
+    lock("user:" + uid)
+    return Attempt.query.filter_by(id=data["attempt"], discord_id=uid, status="checked").filter(
+        Attempt.created > datetime.now(timezone.utc) - timedelta(minutes=10)).first()
+
+
+@app.post("/verification/status")
+def verification_status():
+    data = request.get_json()
+    uid = data.get("discord_id") if isinstance(data, dict) else None
+    if not API_KEYS or not isinstance(uid, str) or not re.fullmatch("[0-9]{15,20}", uid):
+        return {"error": "Invalid request."}, 400
+    status = verify_discord_member(uid, None, "status").get("status")
+    if status in ("verified", "ineligible"):
+        return {"status": status, "checked": False}
+    if status != "unverified":
+        return {"error": "Couldn’t check your Discord roles. Please try again shortly."}, 503
+    pending = Attempt.query.filter_by(discord_id=uid, status="waiting").filter(
+        Attempt.expires > datetime.now(timezone.utc)).first()
+    if pending:
+        return {"status": "waiting", "channel": pending.channel, "checked": False}
+    return {"status": status, "checked": checked_attempt(data) is not None}
+
+
+@app.post("/verification/inviters")
+def inviters():
+    data = request.get_json()
+    attempt = checked_attempt(data)
+    if not attempt:
+        return {"error": "Verification expired. Refresh the page to restart."}, 409
+    query = data.get("query")
+    if not isinstance(query, str) or not 2 <= len(query.strip().removeprefix("@")) <= 32:
+        return {"members": []}
+    if attempt.searches >= 30:
+        return {"error": "Search limit reached. Refresh the page to verify again."}, 429
+    attempt.searches += 1
+    uid = attempt.discord_id
+    db.session.commit()
+    members = search_discord_inviters(uid, query.strip())
+    if members is None:
+        return {"error": "Discord search is unavailable. Try again shortly."}, 503
+    return {"members": members}
 
 
 @app.post("/verification/finish")
 def finish():
     data = request.get_json()
-    if not isinstance(data, dict) or not isinstance(data.get("referrer", ""), str):
-        return {"error": "Invalid request."}, 400
-    uid = data.get("discord_id")
-    if not API_KEYS or not uid or type(data.get("attempt")) is not int:
-        return {"error": "Invalid request."}, 400
-    lock("user:" + uid)
-    now = datetime.now(timezone.utc)
-    attempt = Attempt.query.filter_by(id=data["attempt"], discord_id=uid, status="checked").first()
-    if not attempt or attempt.created < now - timedelta(minutes=10):
+    attempt = checked_attempt(data)
+    if not attempt:
         return {"error": "Verification expired. Refresh the page to restart."}, 409
+    uid = attempt.discord_id
+    now = datetime.now(timezone.utc)
     if Attempt.query.filter_by(discord_id=uid, status="waiting").filter(Attempt.expires > now).first():
         return {"error": "You already have a referral waiting in Discord."}, 409
-    rsn = attempt.rsn
-    if taken(rsn, uid):
-        attempt.status = "duplicate"
-        db.session.commit()
-        return {"error": "That name is already linked. If it’s yours, please open a ticket."}, 409
     source = data.get("source")
     friend = None
+    rsn = None
     if source == "Friend":
-        name = re.sub("[-_]", " ", data.get("referrer", "").lower().strip())
-        matches = Users.query.filter_by(is_active=True, is_member=True).filter(
-            func.translate(func.lower(Users.runescape_name), "_-", "  ") == name,
-            Users.discord_id != uid).limit(2).all()
-        if len(matches) != 1:
-            return {"error": "Enter the current RSN of the clan member who invited you."}, 400
-        friend = matches[0].discord_id
+        friend = data.get("friend_id")
+        # Previous clients supplied an inviter RSN instead of a Discord ID.
+        if friend is None and attempt.rsn and isinstance(data.get("referrer"), str):
+            name = re.sub("[-_]", " ", data["referrer"].lower().strip())
+            matches = Users.query.filter_by(is_active=True, is_member=True).filter(
+                func.translate(func.lower(Users.runescape_name), "_-", "  ") == name).limit(2).all()
+            if len(matches) == 1:
+                friend = matches[0].discord_id
+        if not isinstance(friend, str) or not re.fullmatch("[0-9]{15,20}", friend) or friend == uid:
+            return {"error": "Select the Discord member who invited you."}, 400
         lock("friend:" + friend)
         recent = Attempt.query.filter(Attempt.channel.isnot(None), Attempt.created > now - timedelta(hours=24))
         if recent.filter_by(discord_id=uid).first() or recent.filter_by(referrer=friend).count() >= 3:
             return {"error": "Referral limit reached. Please wait 24 hours."}, 429
-    elif source not in ("Discord", "Reddit", "In game", "Other"):
-        return {"error": "Select how you found us."}, 400
+    elif source in ("Applicant", "Discord", "Reddit", "In game", "Other"):
+        name = data.get("rsn", attempt.rsn)
+        if not isinstance(name, str) or not re.fullmatch("[a-zA-Z0-9 _-]{1,12}", name.strip()):
+            return {"error": "Enter your RuneScape name."}, 400
+        rsn = name.strip()
+        if attempt.lookups >= 5:
+            return {"error": "Lookup limit reached. Refresh the page to verify again."}, 429
+        attempt.lookups += 1
+        db.session.commit()
+        levels = fetch_skill_levels(rsn)
+        if not levels or not levels.get("Overall"):
+            return {"error": "Couldn’t find that name on the OSRS Hiscores. Check it or try again later."}, 400
+        # Recheck after the external lookup: another tab could have finished.
+        attempt = checked_attempt(data)
+        if not attempt or Attempt.query.filter_by(discord_id=uid, status="waiting").filter(
+                Attempt.expires > datetime.now(timezone.utc)).first():
+            return {"error": "Verification expired or already submitted. Check Discord."}, 409
+        if taken(rsn, uid):
+            return {"error": "That name is already linked. If it’s yours, please open a ticket."}, 409
+    else:
+        return {"error": "Choose how to join."}, 400
     result = verify_discord_member(uid, rsn, "request" if friend else "applicant", friend)
+    if result.get("status") == "invalid_friend":
+        return {"error": "That member can’t confirm a referral. Choose another member."}, 400
     status = result.get("status")
     if status != ("waiting" if friend else "verified"):
         attempt.status = status or "discord unavailable"
         db.session.commit()
         return {"error": "Check your Discord membership, roles and pending referrals before trying again."}, 409
     attempt.status = status
+    attempt.rsn = rsn
     attempt.source = source
     attempt.referrer = friend
     attempt.channel = result.get("channel")
     if friend:
         attempt.expires = datetime.fromisoformat(result["expires"])
+    else:
+        result.update(total=levels["Overall"], minimum=clan_requirements()[TOTAL_LEVEL])
     db.session.commit()
     return result
 
@@ -181,10 +240,9 @@ def answer():
     if not attempt or attempt.expires <= datetime.now(timezone.utc):
         return {"error": "Expired or invalid referral."}, 409
     if data["accept"]:
-        if taken(attempt.rsn, uid):
-            return {"error": "Duplicate name."}, 409
-        if verify_discord_member(uid, attempt.rsn, "guest").get("status") != "verified":
+        if verify_discord_member(uid, None, "guest").get("status") != "verified":
             return {"error": "Discord unavailable."}, 503
+        attempt.rsn = None
         attempt.status = "verified"
     else:
         attempt.status = "declined"
