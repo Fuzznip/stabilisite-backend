@@ -8,7 +8,21 @@ from datetime import datetime
 load_dotenv()
 
 
-def verify_discord_member(discord_id: str, rsn: str, mode: str, friend=None) -> dict:
+def search_discord_inviters(discord_id: str, query: str) -> Optional[list]:
+    url = os.getenv("DISCORD_BOT_API")
+    token = os.getenv("DISCORD_BOT_API_TOKEN")
+    if not discord_sync_enabled() or not url or not token:
+        return None
+    try:
+        response = requests.post(f"{url}/{discord_id}/inviters",
+                                 json={"query": query, "token": token}, timeout=5)
+        response.raise_for_status()
+        return response.json()["members"]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return None
+
+
+def verify_discord_member(discord_id: str, rsn: Optional[str], mode: str, friend=None) -> dict:
     url = os.getenv("DISCORD_BOT_API")
     token = os.getenv("DISCORD_BOT_API_TOKEN")
     if not discord_sync_enabled() or not url or not token:
