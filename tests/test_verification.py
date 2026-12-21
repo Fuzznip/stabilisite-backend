@@ -61,11 +61,19 @@ def test_decline_keeps_gate_closed(client, mocker):
                              return_value={"status": "waiting", "channel": "21", "expires": EXPIRES})
     data = dict(discord_id=UID, attempt=check(client, mocker).json["attempt"], source="Friend", friend_id=FRIEND)
     assert client.post("/verification/finish", json=data).status_code == 200
-    assert client.post("/verification/answer", json=dict(discord_id=UID, friend=FRIEND, channel="21",
-                                                        accept=False)).json["status"] == "declined"
+    answer = dict(discord_id=UID, friend=FRIEND, channel="21", accept=False)
+    assert client.post("/verification/answer", json={**answer, "friend": UID}).status_code == 409
+    bot.assert_called_once()
+    bot.return_value = {}
+    assert client.post("/verification/answer", json=answer).status_code == 503
+    assert Attempt.query.one().status == "waiting"
+    bot.return_value = {"status": "kicked"}
+    assert client.post("/verification/answer", json=answer).json["status"] == "declined"
+    bot.assert_called_with(UID, None, "decline", FRIEND, "21")
+    assert client.post("/verification/answer", json=answer).status_code == 409
     data["attempt"] = check(client, mocker).json["attempt"]
     assert client.post("/verification/finish", json=data).status_code == 429
-    bot.assert_called_once()
+    assert bot.call_count == 3
 
 
 def test_challenge_and_rate_limit(client, mocker):
@@ -90,6 +98,31 @@ def test_applicant_and_duplicate(client, mocker):
     assert client.post("/verification/status", json=data).json == {"status": "verified", "checked": False}
     assert gate.taken("BOB", FRIEND)
     assert gate.taken("ALICE", UID)
+
+
+def test_applicant_can_correct_two_typos_without_repeating_turnstile(client, mocker):
+    bot = mocker.patch.object(gate, "verify_discord_member", return_value={"status": "verified"})
+    lookup = mocker.patch.object(gate, "fetch_skill_levels", side_effect=[None, None, {"Overall": 800}])
+    data = dict(discord_id=UID, attempt=check(client, mocker).json["attempt"], source="Applicant")
+    for name, remaining in [("Bbo", 4), ("Bobb", 3)]:
+        response = client.post("/verification/finish", json=dict(**data, rsn=name))
+        assert response.status_code == 400
+        assert f"{remaining} attempts left" in response.json["error"]
+    bot.assert_not_called()
+    assert client.post("/verification/finish", json=dict(**data, rsn="Bob")).json["status"] == "verified"
+    assert lookup.call_count == 3
+    assert Attempt.query.count() == 1
+    bot.assert_called_once_with(UID, "Bob", "applicant", None)
+
+
+def test_sixth_rsn_lookup_is_blocked(client, mocker):
+    lookup = mocker.patch.object(gate, "fetch_skill_levels", return_value=None)
+    data = dict(discord_id=UID, attempt=check(client, mocker).json["attempt"], source="Applicant")
+    assert client.post("/verification/finish", json=dict(**data, rsn="!")).status_code == 400
+    for i in range(5):
+        assert client.post("/verification/finish", json=dict(**data, rsn=f"Typo{i}")).status_code == 400
+    assert client.post("/verification/finish", json=dict(**data, rsn="Bob")).status_code == 429
+    assert lookup.call_count == 5
 
 
 def test_search_requires_fresh_check_for_same_user(client, mocker):
