@@ -15,6 +15,8 @@ from helper.discord_helper import search_discord_inviters, verify_discord_member
 from models.models import Users
 from models.verification import Attempt
 
+MAX_RSN_LOOKUPS = 5
+
 
 def check_turnstile(token, discord_id):
     secret = os.getenv("TURNSTILE_SECRET_KEY")
@@ -189,13 +191,17 @@ def finish():
         if not isinstance(name, str) or not re.fullmatch("[a-zA-Z0-9 _-]{1,12}", name.strip()):
             return {"error": "Enter your RuneScape name."}, 400
         rsn = name.strip()
-        if attempt.lookups >= 5:
-            return {"error": "Lookup limit reached. Refresh the page to verify again."}, 429
+        if attempt.lookups >= MAX_RSN_LOOKUPS:
+            return {"error": "RSN lookup limit reached. Try again after your 10-minute verification expires."}, 429
         attempt.lookups += 1
+        remaining = MAX_RSN_LOOKUPS - attempt.lookups
         db.session.commit()
         levels = fetch_skill_levels(rsn)
         if not levels or not levels.get("Overall"):
-            return {"error": "Couldn’t find that name on the OSRS Hiscores. Check it or try again later."}, 400
+            retry = (f"Check the spelling and try again. {remaining} "
+                     f"{'attempt' if remaining == 1 else 'attempts'} left." if remaining else
+                     "Verify again after this 10-minute session expires.")
+            return {"error": f"Couldn’t find that name on the OSRS Hiscores. {retry}"}, 400
         # Recheck after the external lookup: another tab could have finished.
         attempt = checked_attempt(data)
         if not attempt or Attempt.query.filter_by(discord_id=uid, status="waiting").filter(
@@ -245,6 +251,9 @@ def answer():
         attempt.rsn = None
         attempt.status = "verified"
     else:
+        result = verify_discord_member(uid, None, "decline", attempt.referrer, attempt.channel)
+        if result.get("status") not in ("kicked", "ineligible"):
+            return {"error": "Couldn’t remove the newcomer. Please retry."}, 503
         attempt.status = "declined"
     db.session.commit()
     return {"status": attempt.status}
