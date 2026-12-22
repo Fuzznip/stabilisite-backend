@@ -282,7 +282,7 @@ def reject_application(id):
     remove_discord_roles(user, ["Applied", "Applicant"])
 
     db.session.commit()
-    # Tell the applicant, with the reason staff gave (if any).
+    # Tell the applicant in their channel and by DM, with the reason staff gave (if any).
     send_rejection_message(application, verdict_reason)
     return "Application rejected", 200
 

@@ -40,7 +40,7 @@ BELOW_REQUIREMENTS = (
     "You're welcome to apply again once you do."
 )
 
-# Sent to the applicant when staff reject their clan application.
+# Sent when staff reject a clan application: posted in the application channel and DMed to the applicant.
 REJECTED = (
     "Hey {mention}, thanks for applying to Stability. "
     "Unfortunately your application was not accepted at this time{because}\n\n"
