@@ -299,6 +299,54 @@ def test_older_applications_address_their_channel_by_name():
         "channel_name": "Zezima-application", "category": "Applications"}
 
 
+def _capture_dms(monkeypatch, result=True):
+    dms = []
+    monkeypatch.setattr(application_notifications, "send_discord_dm",
+                        lambda user_id, message: dms.append((user_id, message)) or result)
+    return dms
+
+
+def test_rejection_is_posted_in_the_application_channel_and_dmed(monkeypatch):
+    sent = _capture_messages(monkeypatch)
+    dms = _capture_dms(monkeypatch)
+
+    assert application_notifications.send_rejection_message(_App(), "Not active enough yet") is True
+
+    (message, kwargs), = sent
+    assert kwargs == {"channel_id": "555", "mention_users": ["123"]}
+    assert message.startswith("Hey <@123>, thanks for applying")
+    assert "for the following reason:\n\nNot active enough yet" in message
+    assert dms == [("123", message)]
+
+
+def test_rejection_is_not_posted_by_channel_name(monkeypatch):
+    """Without a channel on record, addressing one by name would create it."""
+    sent = _capture_messages(monkeypatch)
+    dms = _capture_dms(monkeypatch)
+    application = _App()
+    application.discord_channel_id = None
+
+    assert application_notifications.send_rejection_message(application, None) is True
+    assert sent == [] and len(dms) == 1
+
+
+def test_rejection_dm_still_sent_when_the_channel_post_fails(monkeypatch):
+    monkeypatch.setattr(application_notifications, "send_discord_channel_message", lambda message, **kwargs: False)
+    dms = _capture_dms(monkeypatch)
+
+    assert application_notifications.send_rejection_message(_App(), "Below reqs") is True
+    assert len(dms) == 1
+
+
+def test_rejection_reports_failure_when_neither_got_through(monkeypatch):
+    def boom(message, **kwargs):
+        raise RuntimeError("bot down")
+    monkeypatch.setattr(application_notifications, "send_discord_channel_message", boom)
+    _capture_dms(monkeypatch, result=False)
+
+    assert application_notifications.send_rejection_message(_App(), "Below reqs") is False
+
+
 def test_invitation_fits_in_one_discord_message():
     assert len(application_messages.invitation("123456789012345678901")) <= 2000
 

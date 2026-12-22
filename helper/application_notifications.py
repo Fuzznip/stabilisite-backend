@@ -172,12 +172,26 @@ def send_below_requirements_message(application) -> bool:
 
 
 def send_rejection_message(application, reason: Optional[str]) -> bool:
-    """DMs the applicant that their clan application was rejected, with staff's reason. Never raises."""
+    """Tells the applicant their clan application was rejected, with staff's reason:
+    posted in their application channel (pinging them) and sent by DM, since an
+    applicant below the requirements was never let into the channel.
+
+    Only a channel on record is posted in: addressing one by name would create it
+    if it is gone. True if either got through. Never raises."""
+    message = application_messages.rejected(application.user_id, reason)
+    posted = False
     try:
-        return send_discord_dm(application.user_id, application_messages.rejected(application.user_id, reason))
+        if application.discord_channel_id:
+            posted = send_discord_channel_message(
+                message, channel_id=application.discord_channel_id, mention_users=[application.user_id])
+    except Exception:
+        logging.exception("Failed to post rejection in the application channel")
+    try:
+        sent = send_discord_dm(application.user_id, message)
     except Exception:
         logging.exception("Failed to send rejection message")
-        return False
+        sent = False
+    return bool(posted or sent)
 
 
 def send_clan_invitation(application) -> bool:
