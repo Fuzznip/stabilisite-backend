@@ -15,3 +15,5 @@ class Attempt(db.Model):
     expires = db.Column(db.DateTime(timezone=True))
     searches = db.Column(db.Integer, server_default="0", nullable=False)
     lookups = db.Column(db.Integer, server_default="0", nullable=False)
+    # One-time code a flagged applicant sends from RuneLite through Dink.
+    code = db.Column(db.String, unique=True)

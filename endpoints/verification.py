@@ -2,6 +2,7 @@
 import hmac
 import os
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 
@@ -16,6 +17,48 @@ from models.models import Users
 from models.verification import Attempt
 
 MAX_RSN_LOOKUPS = 5
+
+# Bots join through the server's vanity link and enter short words that exist on
+# the Hiscores. Such applicants prove they own the RSN from RuneLite through Dink.
+DINK_COMMAND = "::stabverify"
+DINK_MINUTES = 30
+DINK_RSN_LENGTHS = range(3, 5)
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CODE_LENGTH = 8
+
+
+def same_name(a, b):
+    # RuneLite reports spaces in names as non-breaking spaces.
+    def key(name):
+        return re.sub("[-_\N{NO-BREAK SPACE}]", " ", name.lower()).strip()
+    return key(a) == key(b)
+
+
+def dink_config():
+    """Settings an applicant pastes into Dink with ::dinkimport. None while the check is off."""
+    url = os.getenv("DINK_VERIFY_WEBHOOK", "").strip()
+    if not url:
+        return None
+    return {"notifyChat": True, "chatMessageTypes": ["GAME", "COMMAND"],
+            "chatPatterns": DINK_COMMAND + " *", "chatSendImage": False, "chatWebhook": url}
+
+
+def needs_dink(uid, rsn):
+    """Flag short RSNs from applicants who didn't join through a member's own invite."""
+    if len(rsn) not in DINK_RSN_LENGTHS or not dink_config():
+        return False
+    # The bot reports "vanity", "invite" or "unknown"; anything but "invite" is flagged.
+    return verify_discord_member(uid, None, "status").get("join") != "invite"
+
+
+def dink_state(attempt):
+    return {"status": "dink", "rsn": attempt.rsn, "command": f"{DINK_COMMAND} {attempt.code}",
+            "config": dink_config(), "expires": attempt.expires.isoformat()}
+
+
+def pending_dink(uid):
+    return Attempt.query.filter_by(discord_id=uid, status="dink").filter(
+        Attempt.expires > datetime.now(timezone.utc)).order_by(Attempt.id.desc()).first()
 
 
 def check_turnstile(token, discord_id):
@@ -135,6 +178,9 @@ def verification_status():
         Attempt.expires > datetime.now(timezone.utc)).first()
     if pending:
         return {"status": "waiting", "channel": pending.channel, "checked": False}
+    dink = pending_dink(uid)
+    if dink and dink_config():
+        return {**dink_state(dink), "checked": False}
     return {"status": status, "checked": checked_attempt(data) is not None}
 
 
@@ -209,6 +255,14 @@ def finish():
             return {"error": "Verification expired or already submitted. Check Discord."}, 409
         if taken(rsn, uid):
             return {"error": "That name is already linked. If it’s yours, please open a ticket."}, 409
+        if needs_dink(uid, rsn):
+            attempt.status = "dink"
+            attempt.rsn = rsn
+            attempt.source = source
+            attempt.code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+            attempt.expires = datetime.now(timezone.utc) + timedelta(minutes=DINK_MINUTES)
+            db.session.commit()
+            return dink_state(attempt)
     else:
         return {"error": "Choose how to join."}, 400
     result = verify_discord_member(uid, rsn, "request" if friend else "applicant", friend)
@@ -257,6 +311,57 @@ def answer():
         attempt.status = "declined"
     db.session.commit()
     return {"status": attempt.status}
+
+
+@app.post("/verification/dink")
+def dink_confirm():
+    """stabiliserver forwards a flagged applicant's ::stabverify command from Dink."""
+    data = request.get_json(silent=True)
+    if not API_KEYS or not isinstance(data, dict):
+        return {"error": "Invalid request."}, 400
+    rsn, code = data.get("rsn"), data.get("code")
+    if not isinstance(rsn, str) or not isinstance(code, str):
+        return {"error": "Invalid request."}, 400
+    code = code.strip().upper()
+    if not re.fullmatch(f"[{CODE_ALPHABET}]{{{CODE_LENGTH}}}", code):
+        return {"error": "Unknown code."}, 404
+    found = Attempt.query.filter_by(code=code, status="dink").first()
+    if not found:
+        return {"error": "Unknown code."}, 404
+    uid = found.discord_id
+    lock("user:" + uid)
+    attempt = Attempt.query.filter_by(id=found.id, status="dink").populate_existing().first()
+    if not attempt or attempt.expires <= datetime.now(timezone.utc):
+        return {"error": "Code expired."}, 409
+    if not same_name(rsn, attempt.rsn):
+        # Logged in on another account. Keep the code so they can retry on the right one.
+        return {"error": "Code was sent from a different RSN."}, 409
+    if taken(attempt.rsn, uid):
+        attempt.status = "taken"
+        db.session.commit()
+        return {"error": "That name is already linked."}, 409
+    status = verify_discord_member(uid, attempt.rsn, "applicant").get("status")
+    if not status:
+        # Discord hiccup: keep the code valid so the applicant can type the command again.
+        db.session.rollback()
+        return {"error": "Discord unavailable."}, 503
+    attempt.status = status
+    db.session.commit()
+    if status != "verified":
+        return {"error": "Couldn’t give Applicant access.", "status": status}, 409
+    return {"status": status}
+
+
+@app.post("/verification/dink/cancel")
+def dink_cancel():
+    data = request.get_json(silent=True)
+    uid = data.get("discord_id") if isinstance(data, dict) else None
+    if not API_KEYS or not isinstance(uid, str) or not re.fullmatch("[0-9]{15,20}", uid):
+        return {"error": "Invalid request."}, 400
+    lock("user:" + uid)
+    Attempt.query.filter_by(discord_id=uid, status="dink").update({"status": "cancelled"}, synchronize_session=False)
+    db.session.commit()
+    return {"status": "cancelled"}
 
 
 @app.get("/verification/attempts")
