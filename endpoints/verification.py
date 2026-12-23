@@ -52,13 +52,24 @@ def needs_dink(uid, rsn):
 
 
 def dink_state(attempt):
-    return {"status": "dink", "rsn": attempt.rsn, "command": f"{DINK_COMMAND} {attempt.code}",
-            "config": dink_config(), "expires": attempt.expires.isoformat()}
+    state = {"status": "dink", "rsn": attempt.rsn, "command": f"{DINK_COMMAND} {attempt.code}",
+             "config": dink_config(), "expires": attempt.expires.isoformat()}
+    if attempt.tried_code:
+        # The last ::stabverify that didn't verify, so the page can say what went wrong.
+        state["tried"] = {"code": attempt.tried_code, "rsn": attempt.tried_rsn,
+                          "match": attempt.tried_code == attempt.code}
+    return state
 
 
 def pending_dink(uid):
     return Attempt.query.filter_by(discord_id=uid, status="dink").filter(
         Attempt.expires > datetime.now(timezone.utc)).order_by(Attempt.id.desc()).first()
+
+
+def record_try(attempt, code, rsn):
+    attempt.tried_code = code[:16]
+    attempt.tried_rsn = rsn[:12]
+    db.session.commit()
 
 
 def check_turnstile(token, discord_id):
@@ -323,10 +334,19 @@ def dink_confirm():
     if not isinstance(rsn, str) or not isinstance(code, str):
         return {"error": "Invalid request."}, 400
     code = code.strip().upper()
-    if not re.fullmatch(f"[{CODE_ALPHABET}]{{{CODE_LENGTH}}}", code):
-        return {"error": "Unknown code."}, 404
-    found = Attempt.query.filter_by(code=code, status="dink").first()
+    found = None
+    if re.fullmatch(f"[{CODE_ALPHABET}]{{{CODE_LENGTH}}}", code):
+        found = Attempt.query.filter_by(code=code, status="dink").first()
     if not found:
+        # Wrong code: if the account that sent it is waiting to verify, show them the typo.
+        now = datetime.now(timezone.utc)
+        pending = Attempt.query.filter_by(status="dink").filter(Attempt.expires > now).order_by(Attempt.id.desc())
+        mine = next((a for a in pending if same_name(rsn, a.rsn)), None)
+        if mine:
+            lock("user:" + mine.discord_id)
+            mine = Attempt.query.filter_by(id=mine.id, status="dink").populate_existing().first()
+            if mine:
+                record_try(mine, code, rsn)
         return {"error": "Unknown code."}, 404
     uid = found.discord_id
     lock("user:" + uid)
@@ -335,6 +355,7 @@ def dink_confirm():
         return {"error": "Code expired."}, 409
     if not same_name(rsn, attempt.rsn):
         # Logged in on another account. Keep the code so they can retry on the right one.
+        record_try(attempt, code, rsn)
         return {"error": "Code was sent from a different RSN."}, 409
     if taken(attempt.rsn, uid):
         attempt.status = "taken"
