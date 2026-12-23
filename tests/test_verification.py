@@ -144,6 +144,82 @@ def test_search_requires_fresh_check_for_same_user(client, mocker):
     search.assert_called_once_with(UID, "al")
 
 
+def fake_bot(join):
+    def answer(uid, rsn, mode, *args):
+        return {"status": "unverified", "join": join} if mode == "status" else {"status": "verified"}
+    return answer
+
+
+def flagged(client, mocker, monkeypatch, join="vanity", rsn="Bob"):
+    monkeypatch.setenv("DINK_VERIFY_WEBHOOK", "https://server.test/verify-dink")
+    bot = mocker.patch.object(gate, "verify_discord_member", side_effect=fake_bot(join))
+    data = dict(discord_id=UID, attempt=check(client, mocker).json["attempt"], source="Applicant", rsn=rsn)
+    return bot, client.post("/verification/finish", json=data)
+
+
+def code_of(response):
+    return response.json["command"].split()[1]
+
+
+@pytest.mark.parametrize("join", ["vanity", "unknown", None])
+def test_short_rsn_without_member_invite_must_confirm_with_dink(client, mocker, monkeypatch, join):
+    bot, response = flagged(client, mocker, monkeypatch, join=join)
+    assert response.json["status"] == "dink"
+    assert response.json["config"]["chatWebhook"] == "https://server.test/verify-dink"
+    assert response.json["command"].startswith("::stabverify ")
+    bot.assert_called_once_with(UID, None, "status")
+    status = client.post("/verification/status", json={"discord_id": UID}).json
+    assert status["status"] == "dink" and status["command"] == response.json["command"]
+
+
+@pytest.mark.parametrize("join,rsn", [("invite", "Bob"), ("vanity", "Bo"), ("vanity", "Bobby")])
+def test_member_invites_and_other_lengths_stay_instant(client, mocker, monkeypatch, join, rsn):
+    bot, response = flagged(client, mocker, monkeypatch, join=join, rsn=rsn)
+    assert response.json["status"] == "verified"
+    bot.assert_called_with(UID, rsn, "applicant", None)
+    assert Attempt.query.one().code is None
+
+
+def test_dink_check_is_off_without_webhook(client, mocker):
+    bot = mocker.patch.object(gate, "verify_discord_member", return_value={"status": "verified"})
+    data = dict(discord_id=UID, attempt=check(client, mocker).json["attempt"], source="Applicant", rsn="Bob")
+    assert client.post("/verification/finish", json=data).json["status"] == "verified"
+    bot.assert_called_once_with(UID, "Bob", "applicant", None)
+
+
+def test_dink_code_from_the_right_rsn_verifies(client, mocker, monkeypatch):
+    bot, response = flagged(client, mocker, monkeypatch, rsn="Bo b")
+    code = code_of(response)
+    # RuneLite sends non-breaking spaces in names, and codes are case-insensitive.
+    confirm = dict(rsn="Bo\N{NO-BREAK SPACE}b", code=code.lower())
+    assert client.post("/verification/dink", json={"rsn": "Alice", "code": code}).status_code == 409
+    assert client.post("/verification/dink", json={"rsn": "Bo b", "code": "AAAAAAAA"}).status_code == 404
+    bot.side_effect = None
+    bot.return_value = {}
+    assert client.post("/verification/dink", json=confirm).status_code == 503
+    assert Attempt.query.filter_by(status="dink").count() == 1
+    bot.return_value = {"status": "verified"}
+    assert client.post("/verification/dink", json=confirm).json == {"status": "verified"}
+    bot.assert_called_with(UID, "Bo b", "applicant")
+    assert client.post("/verification/dink", json=confirm).status_code == 404
+    assert gate.taken("bo_b", FRIEND)
+
+
+def test_dink_code_expires_and_can_be_cancelled(client, mocker, monkeypatch):
+    bot, response = flagged(client, mocker, monkeypatch)
+    code = code_of(response)
+    attempt = Attempt.query.filter_by(status="dink").one()
+    attempt.expires = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.session.commit()
+    assert client.post("/verification/dink", json={"rsn": "Bob", "code": code}).status_code == 409
+    assert client.post("/verification/status", json={"discord_id": UID}).json["status"] == "unverified"
+    attempt.expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+    db.session.commit()
+    assert client.post("/verification/dink/cancel", json={"discord_id": UID}).json["status"] == "cancelled"
+    assert client.post("/verification/dink", json={"rsn": "Bob", "code": code}).status_code == 404
+    bot.assert_called_with(UID, None, "status")
+
+
 def test_member_status_needs_no_attempt_and_tracks_rejoins(client, mocker):
     bot = mocker.patch.object(gate, "verify_discord_member", return_value={"status": "verified"})
     data = {"discord_id": UID}
