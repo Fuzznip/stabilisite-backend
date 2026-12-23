@@ -17,3 +17,6 @@ class Attempt(db.Model):
     lookups = db.Column(db.Integer, server_default="0", nullable=False)
     # One-time code a flagged applicant sends from RuneLite through Dink.
     code = db.Column(db.String, unique=True)
+    # Last ::stabverify that didn't verify (wrong code, or sent from another RSN).
+    tried_code = db.Column(db.String)
+    tried_rsn = db.Column(db.String)

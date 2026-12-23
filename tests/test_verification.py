@@ -205,6 +205,28 @@ def test_dink_code_from_the_right_rsn_verifies(client, mocker, monkeypatch):
     assert gate.taken("bo_b", FRIEND)
 
 
+def test_failed_dink_tries_are_shown_to_the_applicant(client, mocker, monkeypatch):
+    bot, response = flagged(client, mocker, monkeypatch, rsn="Bo b")
+    code = code_of(response)
+
+    def tried():
+        return client.post("/verification/status", json={"discord_id": UID}).json.get("tried")
+
+    assert tried() is None
+    # Typo from the right account: matched to the attempt by RSN.
+    assert client.post("/verification/dink", json={"rsn": "Bo\N{NO-BREAK SPACE}b", "code": "nope"}).status_code == 404
+    assert tried() == {"code": "NOPE", "rsn": "Bo\N{NO-BREAK SPACE}b", "match": False}
+    # Right code from another account: matched by the code.
+    assert client.post("/verification/dink", json={"rsn": "Alice", "code": code}).status_code == 409
+    assert tried() == {"code": code, "rsn": "Alice", "match": True}
+    # Wrong code from an unrelated account: nothing to attach it to.
+    assert client.post("/verification/dink", json={"rsn": "Carol", "code": "ZZZZZZZZ"}).status_code == 404
+    assert tried()["rsn"] == "Alice"
+    bot.side_effect = None
+    bot.return_value = {"status": "verified"}
+    assert client.post("/verification/dink", json={"rsn": "Bo b", "code": code}).json == {"status": "verified"}
+
+
 def test_dink_code_expires_and_can_be_cancelled(client, mocker, monkeypatch):
     bot, response = flagged(client, mocker, monkeypatch)
     code = code_of(response)
