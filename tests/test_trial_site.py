@@ -143,7 +143,11 @@ def test_vouch_notes_reach_staff_and_the_board_but_never_the_trialist(client, bo
     assert body.status_code == 200
     assert body.json["vouches"] == []
     assert "Left mid-raid" not in body.get_data(as_text=True)
-    assert body.json["trial"]["vouches"] == [BOARD]            # who vouched is visible, not what they said
+    assert body.json["trial"]["vouches"] == []                 # nor that anyone vouched at all
+    act(client, OTHER_BOARD, "vouch", number=board, recommendation="recommend", notes="Played one raid together.")
+    mine = client.get(f"/trial-board/site/me?user_id={TRIALIST}").json
+    assert (mine["trial"]["vouches"], mine["trial"]["volunteers"]) == ([], [BOARD])
+    assert list(mine["people"]) == [BOARD]                     # vouching alone names nobody
     assert detail(STRANGER).status_code == 409
 
     # A board member on trial themselves reads nobody's notes about them.
@@ -153,6 +157,9 @@ def test_vouch_notes_reach_staff_and_the_board_but_never_the_trialist(client, bo
     body = client.get(f"/trial-board/site/trials/{own}?user_id={OTHER_BOARD}")
     assert body.status_code == 200 and body.json["vouches"] == []
     assert "Quiet in voice" not in body.get_data(as_text=True)
+    assert body.json["trial"]["vouches"] == []
+    assert next(t for t in overview(client, OTHER_BOARD)["queue"] if t["id"] == own)["vouches"] == []
+    assert next(t for t in overview(client, BOARD)["queue"] if t["id"] == own)["vouches"] == [BOARD]
 
 
 def test_only_board_members_act_and_only_listed_actions_exist(client, board):

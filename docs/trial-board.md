@@ -32,13 +32,15 @@ Until settings exist, every trial endpoint answers 409 saying so.
    trial, with a deadline `TRIAL_BOARD_TRIAL_DAYS` (14) later.
 2. Trial Board members pick it up, on the site or with `/trial join`. Each
    one is announced in the trialist's private Discord channel ("X from the Trial
-   Board will be helping with your trial") and let into that channel.
+   Board will be helping with your trial") and can then write in that channel.
+   The whole Trial Board can read every trial channel; only those who joined can write.
 
 People see these members called "the Trial Board". In code and data they are
 `volunteers`.
 3. They arrange a time in the channel and play. Nothing is scheduled here.
 4. Board members who took part leave a vouch: a recommendation and a note, for
-   staff and the whole Trial Board to read on the website (never the trialist). Vouching without picking the trial up first is fine; it counts them in.
+   staff and the whole Trial Board to read on the website (never the trialist). Vouching without picking the trial up first is fine; it does not put them on the trial.
+   The trialist is never shown that, when or by whom a vouch was given.
 5. Staff read the vouches and give the verdict, which then carries itself out
    (next section).
 
@@ -81,7 +83,7 @@ loads the site's trials page.
 |---|---|---|
 | Trial channel silent for `TRIAL_BOARD_QUIET_DAYS` (3) | "Have you found a time?" | Trial channel, naming the trialist and volunteers in the embed (no separate ping line). Only once someone has volunteered. |
 | No volunteer `TRIAL_BOARD_UNCLAIMED_DAYS` (2) after the start, or after the last volunteer stepped back | "Nobody has picked this up" | Queue channel, pinging the trial board role. |
-| No vouch `TRIAL_BOARD_VOUCH_DAYS` (7) after the start | "No vouches yet" | Trial channel, naming the trialist and volunteers in the embed (no separate ping line). |
+| No vouch `TRIAL_BOARD_VOUCH_DAYS` (7) after the start | "No vouches yet" | Queue channel, pinging the volunteers. Never the trial channel. |
 | `TRIAL_BOARD_CLOSING_DAYS` (5) before the deadline | "This trial ends soon" | Trial channel. |
 | Deadline reached | Staff review needed | Staff channel. |
 
@@ -131,14 +133,15 @@ validation failure, 503 disabled/unavailable. A trial is named by `number` or by
 - Board: `join`, `leave`, `vouch` (`recommendation`: `recommend`/`more_time`/
   `concern`, `notes`), `list`.
 - Anyone with access (staff, board, the trialist): `get`. Vouch notes are never
-  in it.
+  in it, and for the trialist `vouches` is always empty.
 - Staff: `create` (`applicant`, `channel`, `request_id`), `close` (`outcome`,
   and `reason` when declining),
   `pause`, `resume`, `health`, `job`, `recover` (`delivery`, `status`:
   `pending` to send again, `cancelled` to drop it, or `sent` with the `message`
   and `channel` it landed in). The bot has no commands for pause, resume, health
   or recover; staff use the website.
-- Transport only (`actor: null`): `bootstrap`, `channels`, `role`, `roles`,
+- Transport only (`actor: null`): `bootstrap` (`channels` to watch for conversation, and
+  `board_channels` the whole board may read: open trials plus closed ones not yet archived), `channels`, `role`, `roles`,
   `activity` (`channel`), `dispatch`, `ack`, `problem` (`message`, or null to
   clear). `suspend` is still accepted from older bots and now only records a
   problem; it no longer pauses the board.
@@ -155,7 +158,7 @@ same rules as the bot. Discord IDs are returned as strings.
 - `GET /trial-board/site/overview?user_id=`. For staff, `staff.issues` lists
   messages that did not send (with the trialist) and `staff.bot_problem` is what
   the bot says is stopping it, or null.
-- `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff; a board member also gets their own)
+- `GET /trial-board/site/trials/<id>?user_id=` (vouch notes for staff and the board, never the trialist, whose `vouches` are always empty)
 - `GET /trial-board/site/settings?user_id=` (site admins only): `settings`,
   whether they are `configured`, and the server's text `channels` and `roles`
   to choose from (both null when the bot cannot be asked).

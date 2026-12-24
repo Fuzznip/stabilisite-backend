@@ -16,8 +16,8 @@ Here are 3 tips to ask clan members for your vouches:
 - Post in the <#{vouch_channel}> channel that you're a trialist looking for a vouch.
 - Post in the in-game clan chat. Less reliable but still works!
 
-__3. Existing Member Gives You a Vouch.__ The clan member(s) you run with will DM staff they vouch for you, and staff will post here as confirmation.
-- IMPORTANT: Please stay proactive and directly ask clan members to DM staff your vouch. **Assume if you don't see the confirmation message in this channel, staff isn't aware of the vouches and they won't count.**
+__3. Existing Member Gives You a Vouch.__ The clan member(s) you run with will tell staff privately how it went. Vouches are confidential, so you won't be told when one is given or what it says.
+- IMPORTANT: Please stay proactive and ask the clan members you run with to send staff their vouch.
 
 __4. Become a Full Member!__ Once 2 vouches are complete, you will be accepted as the Quester rank!
 
