@@ -23,7 +23,7 @@ from helper.discord_helper import list_discord_channels, list_discord_roles
 from models.models import Users
 from models.trial_board import jobs as J, trials as T, volunteers as V
 from services.trial_board import RuleError, TrialBoard
-from services.trial_board_api import Controller, Settings, build_board
+from services.trial_board_api import Controller, Settings, build_board, visible_to
 from services.trial_board_members import ClanMembers
 
 log = logging.getLogger(__name__)
@@ -114,7 +114,7 @@ def trial_board_me():
     trial = viewer.board.get(found) if found else None
     return jsonify(
         is_staff=viewer.is_staff, is_volunteer=viewer.is_volunteer,
-        trial=present_trial(trial) if trial else None,
+        trial=present_trial(visible_to(trial, viewer.id)) if trial else None,
         people=people(trial['volunteers']) if trial else {},
         now=viewer.board.now(), trial_days=viewer.settings.trial_days)
 
@@ -129,10 +129,10 @@ def trial_board_overview():
     board.tick()
     queue, staff = [], None
     if viewer.is_staff or viewer.is_volunteer:
-        queue = board.list()
+        queue = [visible_to(t, viewer.id) for t in board.list()]
     with db.engine.connect() as c:
         if viewer.is_staff:
-            closed = [board.get(i) for i in c.execute(
+            closed = [visible_to(board.get(i), viewer.id) for i in c.execute(
                 sa.select(T.c.id).where(T.c.status == 'closed').order_by(T.c.id.desc()).limit(20)).scalars().all()]
             members = [str(u) for u in c.execute(
                 sa.select(V.c.user_id).where(V.c.approved).order_by(V.c.user_id)).scalars()]
@@ -164,9 +164,9 @@ def trial_board_trial(number):
     viewer = Viewer(request.args.get('user_id'))
     trial = viewer.run('get', {'number': number})  # enforces who may see it
     # Staff and the whole board read every vouch, so anyone can speak up about what
-    # others noticed. Never the trialist, even one who is on the board themselves.
+    # others noticed. Never the trialist, even one who is on the board or staff themselves.
     notes = []
-    if viewer.is_staff or (viewer.is_volunteer and viewer.id != trial['applicant']):
+    if viewer.id != trial['applicant'] and (viewer.is_staff or viewer.is_volunteer):
         notes = [{'author': str(r['author']), 'recommendation': r['recommendation'],
                   'notes': r['notes'], 'created': r['created']} for r in viewer.board.vouches(number)]
     return jsonify(
@@ -187,7 +187,7 @@ def trial_board_site_action():
         return jsonify(error='Unknown trial board action.'), 400
     viewer = Viewer(body.get('user_id'))
     result = viewer.run(action, data)
-    return jsonify(result=present_trial(result) if isinstance(result, dict) else None)
+    return jsonify(result=present_trial(visible_to(result, viewer.id)) if isinstance(result, dict) else None)
 
 
 # ---- settings: staff choose the channels, roles and reminder timings here
