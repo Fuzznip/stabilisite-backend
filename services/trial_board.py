@@ -257,7 +257,8 @@ class TrialBoard:
             raise RuleError('Choose recommend/more_time/concern and write 5–1800 characters.')
 
     def vouch(self, trial, user, recommendation, notes):
-        """A board member's private note to staff. Vouching also counts them as a volunteer."""
+        """A board member's private note to staff. It does not put them on the trial:
+        the trialist can see who is, and must never learn that or when someone vouched."""
         self._check_vouch(recommendation, notes)
         with self.tx() as c:
             self.require_running(c)
@@ -265,9 +266,6 @@ class TrialBoard:
             self._board_member(c, t, user)
             if user in t['vouches']:
                 raise RuleError('You already vouched on this trial. Edit it on the website instead.')
-            if user not in t['volunteers']:
-                # They played together without announcing it first; no channel message needed.
-                c.execute(S.insert().values(trial=trial, user_id=user, created=self.now()))
             ident = c.execute(F.insert().values(trial=trial, author=user, recommendation=recommendation,
                 notes=notes.strip(), created=self.now()).returning(F.c.id)).scalar_one()
             t = self.changed(c, trial)
@@ -415,6 +413,12 @@ class TrialBoard:
         with self.engine.connect() as c:
             return list(c.execute(sa.select(T.c.channel).where(OPEN, T.c.channel.is_not(None))).scalars())
 
+    def board_channels(self):
+        """Every trial channel the board can read: open trials, and closed ones until they are archived."""
+        with self.engine.connect() as c:
+            return list(c.execute(sa.select(T.c.channel).where(T.c.channel.is_not(None), sa.or_(
+                OPEN, T.c.membership.is_not(None), T.c.archive_at.is_not(None))).distinct()).scalars())
+
     def activity(self, channel):
         """Someone wrote in a trial channel. Returns False for channels with no open trial."""
         with self.engine.begin() as c:
@@ -440,7 +444,8 @@ class TrialBoard:
                 if t['vouches']:
                     continue  # the board has done its part; staff decide from here
                 if now >= t['created'] + self.vouch_after:
-                    self.enqueue(c, t, 'nudge', {'event': 'week', 'dest': in_channel}, 'week', once=True)
+                    # To the board only: the trialist must not learn whether anyone has vouched.
+                    self.enqueue(c, t, 'nudge', {'event': 'week', 'dest': 'queue'}, 'week', once=True)
                 if not t['volunteers']:
                     # Nobody has picked it up: ping the board, once per time it sits unclaimed.
                     left = c.execute(sa.select(sa.func.max(A.c.created)).where(

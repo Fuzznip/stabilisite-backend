@@ -24,6 +24,11 @@ def ident(value, label='ID'):
     return value
 
 
+def visible_to(trial, user):
+    """The trial as `user` may see it: a trialist is never told who vouched for them, or that anyone did."""
+    return dict(trial, vouches=[]) if trial['applicant'] == user else trial
+
+
 @dataclass(frozen=True)
 class Settings:
     guild_id: int
@@ -185,7 +190,8 @@ class Controller:
             if actor is not None:
                 raise RuleError('This operation is for the Discord transport only.')
             if action == 'bootstrap':
-                return {'config': asdict(self.cfg), 'paused': self.s.paused(), 'channels': self.s.channels()}
+                return {'config': asdict(self.cfg), 'paused': self.s.paused(), 'channels': self.s.channels(),
+                        'board_channels': self.s.board_channels()}
             if action == 'channels':
                 return self.s.channels()
             if action == 'problem':
@@ -280,7 +286,7 @@ class Controller:
         if action == 'list':
             if not staff:
                 require_board()
-            return self.s.list()[:100]
+            return [visible_to(t, user) for t in self.s.list()[:100]]
         if action in ('join', 'leave', 'vouch', 'edit_vouch'):
             require_board()
             trial = target()
@@ -295,7 +301,7 @@ class Controller:
             t = self.s.get(target())
             if not staff and user != t['applicant']:
                 require_board()
-            return t
+            return visible_to(t, user)
         raise RuleError('Unknown trial action.')
 
     def check_destination(self, job, channel):

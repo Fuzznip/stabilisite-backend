@@ -13,7 +13,7 @@ from flask import Flask
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from models.trial_board import metadata, state, jobs as J, trials as T
+from models.trial_board import assignments as S, metadata, state, jobs as J, trials as T
 from services.trial_board import DAY, RuleError, TrialBoard
 from services.trial_board_api import Settings, make_blueprint
 
@@ -125,8 +125,9 @@ class TrialBoardTests(unittest.TestCase):
         self.assertEqual([k for k, _ in self.jobs(t['id'])], ['card', 'welcome', 'card', 'assigned'])
         self.result('vouch', self.voucher, number=t['id'], recommendation='recommend', notes='Listened and participated well.')
         self.result('vouch', self.other, applicant=1, recommendation='more_time', notes='Quiet but followed calls.')
-        seen = self.result('get', self.user, number=t['id'])   # the trialist sees who, never the notes
-        self.assertEqual((seen['volunteers'], seen['vouches']), ([10, 11], [10, 11]))
+        seen = self.result('get', self.user, number=t['id'])   # the trialist sees who joined, never who vouched
+        self.assertEqual((seen['volunteers'], seen['vouches']), ([10], []))
+        self.assertEqual(self.result('get', self.voucher, number=t['id'])['vouches'], [10, 11])
         self.assertNotIn('notes', json.dumps(seen))
         closed = self.result('close', self.staff, number=t['id'], outcome='accepted')
         self.assertEqual((closed['status'], closed['outcome']), ('closed', 'accepted'))
@@ -335,15 +336,16 @@ class TrialBoardTests(unittest.TestCase):
         self.s.join(t['id'], 10)   # and they can come back
         self.assertEqual(self.jobs(t['id']).count(('assigned', {'user': 10})), 2)
 
-    def test_vouching_without_joining_first_counts_them_in_quietly(self):
+    def test_vouching_does_not_join_and_tells_the_trialist_nothing(self):
         self.ready()
         t = self.trial()
         self.s.vouch(t['id'], 10, 'recommend', 'Did a quick raid together.')
         after = self.s.get(t['id'])
-        self.assertEqual((after['volunteers'], after['vouches']), ([10], [10]))
+        self.assertEqual((after['volunteers'], after['vouches']), ([], [10]))
         kinds = [k for k, _ in self.jobs(t['id'])]
-        self.assertIn('vouch', kinds)
-        self.assertNotIn('assigned', kinds)   # nothing to announce after the fact
+        self.assertEqual(kinds, ['card', 'welcome', 'card', 'vouch'])   # nothing new for the trial channel
+        self.assertEqual(self.s.join(t['id'], 10)['volunteers'], [10])   # and they can still join
+        self.assertIn(('assigned', {'user': 10}), self.jobs(t['id']))
         with self.assertRaises(RuleError):
             self.s.vouch(t['id'], 10, 'recommend', 'A second opinion from me.')
 
@@ -458,7 +460,7 @@ class TrialBoardTests(unittest.TestCase):
         self.s.vouch(vouched['id'], 10, 'recommend', 'Ran a few raids together.')
         self.now += 7 * DAY
         self.s.tick()
-        self.assertIn(('nudge', {'event': 'week', 'dest': 'trial'}), self.jobs(quiet['id']))
+        self.assertIn(('nudge', {'event': 'week', 'dest': 'queue'}), self.jobs(quiet['id']))
         self.assertEqual(self.nudges(vouched['id']), [])          # vouched trials are left alone
         self.s.tick()
         self.assertEqual(self.nudges(quiet['id']).count('week'), 1)
@@ -586,6 +588,37 @@ class TrialBoardTests(unittest.TestCase):
         self.assertEqual(boot['channels'], [151])
         self.assertEqual(self.result('channels'), [151])
         self.assertEqual(boot['config']['quiet_days'], 3)
+
+    def test_board_reads_trial_channels_until_they_are_archived(self):
+        self.with_members()
+        t, withdrawn = self.trial(1), self.trial(2)
+        self.s.close(withdrawn['id'], 99, 'withdrawn')
+        self.s.close(t['id'], 99, 'accepted')
+        self.assertEqual(self.result('bootstrap')['board_channels'], [151])   # waiting for the promotion
+        self.now += 14 * DAY
+        self.s.tick()
+        self.assertEqual(self.result('bootstrap')['board_channels'], [151])   # its day of closing words
+        self.now += DAY
+        self.s.tick()
+        self.assertEqual(self.result('bootstrap')['board_channels'], [])
+
+    def test_migration_frees_board_members_who_only_vouched(self):
+        self.ready()
+        t = self.trial()
+        self.s.join(t['id'], 10)
+        self.s.vouch(t['id'], 10, 'recommend', 'Joined, then vouched.')
+        self.s.vouch(t['id'], 11, 'recommend', 'Only ever vouched.')
+        with self.engine.begin() as c:   # what vouching used to do
+            c.execute(S.insert().values(trial=t['id'], user_id=11, created=self.now))
+        path = Path(__file__).parents[1] / 'migrations/versions/034_trial_vouch_is_not_joining.py'
+        spec = importlib.util.spec_from_file_location('migration_034', path)
+        migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migration)
+        with self.base.begin() as c, patch.object(migration, 'op') as op:
+            op.execute.side_effect = lambda sql: c.execute(sa.text(sql.replace('new_stability', self.schema)))
+            migration.upgrade()
+        after = self.s.get(t['id'])
+        self.assertEqual((after['volunteers'], after['vouches']), ([10], [10, 11]))
 
     def test_request_id_replays_even_after_close_or_pause(self):
         self.ready()
