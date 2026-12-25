@@ -46,6 +46,16 @@ People see these members called "the Trial Board". In code and data they are
 
 The trialist only ever needs Discord.
 
+## More time
+
+Until there is a verdict, staff can `extend` a trial by 1 to 60 `days`, before or
+after its end date has passed (a trial stays open until staff decide). Days are
+added to the end date, or to now if that has already passed, and the new end
+date cannot be more than 60 days away. The trialist is told the new date, and the
+"ends soon" and "staff review needed" reminders are sent again for it. Extending
+by less than the "ends soon" period does not repeat that one. To extend a trial
+that has been approved, undo the approval first.
+
 ## Verdicts
 
 `close` ends the trial at once. What follows depends on the outcome:
@@ -134,7 +144,7 @@ validation failure, 503 disabled/unavailable. A trial is named by `number` or by
   `concern`, `notes`), `list`.
 - Anyone with access (staff, board, the trialist): `get`. Vouch notes are never
   in it, and for the trialist `vouches` is always empty.
-- Staff: `create` (`applicant`, `channel`, `request_id`), `close` (`outcome`,
+- Staff: `create` (`applicant`, `channel`, `request_id`), `extend` (`days`), `close` (`outcome`,
   and `reason` when declining),
   `pause`, `resume`, `health`, `job`, `recover` (`delivery`, `status`:
   `pending` to send again, `cancelled` to drop it, or `sent` with the `message`
@@ -165,7 +175,7 @@ same rules as the bot. Discord IDs are returned as strings.
 - `PUT /trial-board/site/settings` `{user_id, settings}` (site admins only):
   validates and saves; 409 with the reason if they would not work.
 - `POST /trial-board/site/actions` `{user_id, action, data}` with `join`, `leave`,
-  `vouch`, `close` (`outcome`, `reason`), `pause`, `resume`, and `recover`
+  `vouch`, `extend` (`days`), `close` (`outcome`, `reason`), `pause`, `resume`, and `recover`
   (`delivery`, `status`: `pending` or `cancelled`)
 
 Trials in these responses carry `reason`, `closed_at`, `archive_at` (when the

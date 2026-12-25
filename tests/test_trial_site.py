@@ -130,6 +130,15 @@ def test_board_member_volunteers_vouches_and_staff_closes(client, board):
     assert (closed["status"], closed["outcome"]) == ("closed", "accepted")
 
 
+def test_staff_extend_a_trial_from_the_site(client, board):
+    before = overview(client, STAFF)["queue"][0]["deadline"]
+    assert act(client, BOARD, "extend", number=board, days=7).status_code == 409
+    extended = act(client, STAFF, "extend", number=board, days=7)
+    assert extended.status_code == 200, extended.json
+    assert extended.json["result"]["deadline"] == before + 7 * 86400
+    assert extended.json["result"]["status"] == "open"
+
+
 def test_vouch_notes_reach_staff_and_the_board_but_never_the_trialist(client, board):
     act(client, BOARD, "vouch", number=board, recommendation="concern", notes="Left mid-raid without a word.")
 
