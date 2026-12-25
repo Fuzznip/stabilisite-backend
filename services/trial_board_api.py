@@ -249,7 +249,7 @@ class Controller:
             raise RuleError('A Discord actor is required.')
         if action == 'volunteer':
             return self.s.volunteer(user)
-        if action in {'pause', 'resume', 'health', 'create', 'close', 'undo', 'job', 'recover'}:
+        if action in {'pause', 'resume', 'health', 'create', 'extend', 'close', 'undo', 'job', 'recover'}:
             require_staff()
             if action in ('pause', 'resume'):
                 self.s.pause(action == 'pause', user)
@@ -263,6 +263,8 @@ class Controller:
                 if not isinstance(key, str):
                     raise RuleError('A stable request ID is required.')
                 return self.s.create(applicant, channel, self.cfg.trial_days, user, external_key=key)
+            elif action == 'extend':
+                return self.s.extend(target(), user, data.get('days'))
             elif action == 'close':
                 return self.s.close(target(), user, data.get('outcome'), data.get('reason'))
             elif action == 'undo':

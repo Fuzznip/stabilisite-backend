@@ -39,11 +39,13 @@ OPEN = T.c.status.not_in(['closed', 'cancelled'])
 # Where each kind of message is delivered unless the job says otherwise.
 # `transcript` is the bot's own transcripts channel: `archive` saves the trial
 # channel there and then deletes it.
-DESTINATIONS = {'card': 'queue', 'welcome': 'trial', 'assigned': 'trial', 'left': 'trial',
+DESTINATIONS = {'card': 'queue', 'welcome': 'trial', 'assigned': 'trial', 'left': 'trial', 'extended': 'trial',
                 'vouch': 'staff', 'staff': 'staff', 'verdict': 'trial', 'promoted': 'trial', 'undone': 'trial',
                 'archive': 'transcript'}
 # How long a trial channel stays open for closing words once its verdict has played out.
 CLOSING_WORDS = DAY
+# The longest a trial can be started for, and the furthest away an extension can put its end.
+MAX_DAYS = 60
 
 
 class RuleError(ValueError):
@@ -192,7 +194,7 @@ class TrialBoard:
         return t
 
     def create(self, applicant, channel, days, actor, external_key=None, allow_paused=False):
-        if type(days) is not int or not 1 <= days <= 60:
+        if type(days) is not int or not 1 <= days <= MAX_DAYS:
             raise RuleError('Use a trial length of 1–60 days.')
         with self.tx() as c:
             if external_key is not None:
@@ -300,6 +302,40 @@ class TrialBoard:
             query = query.where(F.c.author == author)
         with self.engine.connect() as c:
             return [dict(r) for r in c.execute(query.order_by(F.c.id)).mappings()]
+
+    def extend(self, trial, actor, days):
+        """Staff give an open trial more time, before or after its end date has passed.
+
+        Days count from the end date, or from now if that is already behind us, so
+        an overdue trial gets all of them. The end-of-trial reminders come round
+        again for the new date.
+        """
+        if type(days) is not int or not 1 <= days <= MAX_DAYS:
+            raise RuleError(f'Extend by 1 to {MAX_DAYS} days.')
+        with self.tx() as c:
+            self.require_running(c)
+            t = self._open(c, trial)
+            now = self.now()
+            deadline = max(now, t['deadline']) + days * DAY
+            if deadline > now + MAX_DAYS * DAY:
+                raise RuleError(f'A trial cannot end more than {MAX_DAYS} days from now.')
+            # Messages about the old end date: drop what has not gone out.
+            stale = [f'{trial}:staff:deadline', f'{trial}:nudge:closing']
+            c.execute(J.update().where(J.c.trial == trial, J.c.status == 'pending', sa.or_(
+                J.c.dedupe.in_(stale), J.c.kind == 'extended')).values(status='cancelled'))
+            # Free their keys so they are sent again for the new date.
+            c.execute(J.update().where(J.c.dedupe.in_(stale)).values(
+                dedupe=J.c.dedupe + f":before:{t['revision']}"))
+            c.execute(T.update().where(T.c.id == trial).values(deadline=deadline))
+            t = self.changed(c, trial)
+            self.enqueue(c, t, 'extended')
+            if deadline - now <= self.closing:
+                # The closing reminder is due already, but the extension message says
+                # when the trial ends: count the reminder as dealt with.
+                self.enqueue(c, t, 'nudge', {'event': 'closing'}, 'closing', once=True)
+                c.execute(J.update().where(J.c.dedupe == stale[1]).values(status='cancelled'))
+            self.audit(c, actor, f'extend:{days}', trial)
+            return t
 
     def close(self, trial, actor, outcome, reason=None):
         """Staff's verdict. Ends the trial now; see the module docstring for what follows."""
@@ -492,7 +528,7 @@ class TrialBoard:
                 t = self.one(c, T, T.c.id == job['trial'])
                 closed = t['status'] in ('closed', 'cancelled')
                 stale_card = job['kind'] == 'card' and job['revision'] != t['revision']
-                pointless = closed and job['kind'] in ('welcome', 'assigned', 'nudge')
+                pointless = closed and job['kind'] in ('welcome', 'assigned', 'nudge', 'extended')
                 if stale_card or pointless:
                     c.execute(J.update().where(J.c.id == job['id']).values(status='cancelled'))
                     continue

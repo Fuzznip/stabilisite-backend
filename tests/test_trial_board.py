@@ -481,6 +481,71 @@ class TrialBoardTests(unittest.TestCase):
         self.assertEqual(self.jobs(t['id'])[-1], ('staff', {'event': 'deadline'}))
         self.assertEqual(self.s.get(t['id'])['status'], 'open')   # deadlines never decide anything
 
+    # ---- more time
+
+    def test_extending_before_the_end_adds_days_and_the_reminders_come_round_again(self):
+        self.ready()
+        t = self.trial()
+        self.s.vouch(t['id'], 10, 'more_time', 'Only managed one raid so far.')
+        self.now += 10 * DAY
+        self.s.tick()
+        self.drain()
+        extended = self.result('extend', self.staff, applicant=1, days=7)
+        self.assertEqual((extended['status'], extended['deadline']), ('open', t['created'] + 21 * DAY))
+        self.s.tick()
+        self.assertEqual(self.drain(), ['card', 'extended'])       # the last call for the old date is not repeated
+        self.now += 6 * DAY
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(self.nudges(t['id']), ['closing', 'closing'])
+        self.assertEqual(self.staff_events(t['id']), [])           # the old end date passed unremarked
+        self.now += 5 * DAY
+        self.s.tick()
+        self.assertEqual(self.staff_events(t['id']), ['deadline'])
+
+    def test_extending_an_overdue_trial_counts_from_now_and_staff_are_asked_again(self):
+        members = self.with_members()
+        self.ready()
+        t = self.trial()
+        self.s.vouch(t['id'], 10, 'more_time', 'Only managed one raid so far.')   # no reminders about missing help
+        self.now += 20 * DAY
+        self.s.tick()
+        self.drain()
+        extended = self.result('extend', self.staff, number=t['id'], days=3)
+        self.assertEqual(extended['deadline'], self.now + 3 * DAY)
+        self.s.tick()
+        # Already inside the last-call window: the extension message has just given the date.
+        self.assertEqual(self.drain(), ['card', 'extended'])
+        self.now += 3 * DAY
+        self.s.tick()
+        self.assertEqual(self.staff_events(t['id']), ['deadline', 'deadline'])
+        self.result('extend', self.staff, number=t['id'], days=10)
+        self.result('close', self.staff, number=t['id'], outcome='accepted')
+        self.assertEqual(members.calls, [])                        # promoted at the new date, not the old one
+        self.now += 10 * DAY
+        self.s.tick()
+        self.assertEqual(members.calls, [('promote', 1)])
+
+    def test_extending_drops_unsent_messages_about_the_old_date(self):
+        t = self.trial()
+        self.drain()
+        self.now += 14 * DAY
+        self.s.tick()                                              # staff notice queued, not sent
+        self.s.extend(t['id'], 99, 7)
+        self.s.extend(t['id'], 99, 7)
+        self.assertEqual(self.drain(), ['card', 'extended'])       # one message, with the final date
+
+    def test_only_staff_extend_and_only_open_trials_within_limits(self):
+        self.ready()
+        t = self.trial()
+        for actor in (self.user, self.voucher):
+            self.assertEqual(self.call('extend', actor, number=t['id'], days=7).status_code, 409)
+        for days in (0, -1, 61, '7', 7.5, True, None, 50):         # 50: past the furthest allowed end
+            self.assertEqual(self.call('extend', self.staff, number=t['id'], days=days).status_code, 409, days)
+        self.assertEqual(self.s.get(t['id'])['deadline'], t['deadline'])
+        self.s.close(t['id'], 99, 'accepted')
+        self.assertEqual(self.call('extend', self.staff, number=t['id'], days=7).status_code, 409)
+
     def test_reminders_survive_later_changes_but_not_closing(self):
         self.ready()
         t = self.trial()
