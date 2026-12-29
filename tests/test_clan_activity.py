@@ -57,6 +57,8 @@ def test_calendar_boundaries_compare_closed_periods_and_regular_ytd():
     assert [period.label for period in comparison_periods(today, "quarter")[:2]] == ["Q4 2026", "Q3 2026"]
     assert [period.label for period in comparison_periods(today, "year")[:2]] == ["Q4 2026", "Q4 2025"]
     assert [period.label for period in comparison_periods(today, "annual")[:2]] == ["2026", "2025"]
+    new_year_ytd = comparison_periods(date(2027, 1, 1), "ytd")[0]
+    assert new_year_ytd.label == "2027 YTD" and new_year_ytd.start == new_year_ytd.end
     assert [period.end for period in comparison_periods(date(2028, 2, 29), "ytd")[:2]] == [
         date(2028, 2, 29), date(2027, 3, 1),
     ]

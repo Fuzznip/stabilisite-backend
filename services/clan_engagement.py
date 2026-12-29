@@ -60,10 +60,6 @@ def calendar_period(start, months):
 def comparison_periods(today, mode):
     """The selected period, its comparator, and a preceding period for each retention rate."""
     if mode == "ytd":
-        current_start = date(today.year, 1, 1)
-        if today == current_start:
-            # With no completed days this year, present the last completed year.
-            return comparison_periods(today, "annual")
         def year_to_date(year):
             if today.month == 2 and today.day == 29 and not isleap(year):
                 cutoff = date(year, 3, 1)
