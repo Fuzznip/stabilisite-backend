@@ -5,10 +5,12 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from flask import jsonify, request
+from sqlalchemy import func
 
 from app import app, db
 from models.clan_activity import ClanActivityReport
 from models.models import Users
+from services.clan_engagement import COMPARISONS, build_comparison
 
 
 def private_response(data, status=200):
@@ -30,18 +32,27 @@ def clan_activity():
     ).first():
         return private_response({"error": "Staff access required"}, 403)
 
-    latest = ClanActivityReport.query.order_by(ClanActivityReport.report_date.desc()).first()
-    if latest is None:
-        return private_response({"latest": None, "history": []})
-
+    mode = request.args.get("compare", "month")
+    if mode not in COMPARISONS:
+        return private_response({"error": "Unknown comparison period"}, 400)
+    reports = ClanActivityReport.query.filter(ClanActivityReport.member_roster.is_not(None))
+    latest = reports.order_by(ClanActivityReport.report_date.desc()).first()
     today = datetime.now(timezone.utc).date()
+    first_day = db.session.query(func.min(ClanActivityReport.report_date)).filter(
+        ClanActivityReport.member_roster.is_not(None)
+    ).scalar()
+    comparison = build_comparison(mode, today, first_day, latest.report_date if latest else None)
+    if latest is None:
+        return private_response({"latest": None, "history": [], "comparison": comparison})
+
     cutoff = today - timedelta(days=29)
     history = db.session.query(
         ClanActivityReport.report_date,
-        ClanActivityReport.windows["7"]["active_accounts"].as_integer(),
-        ClanActivityReport.windows["30"]["active_accounts"].as_integer(),
+        ClanActivityReport.windows["7"]["active_members"].as_integer(),
+        ClanActivityReport.windows["30"]["active_members"].as_integer(),
     ).filter(
-        ClanActivityReport.report_date.between(cutoff, today)
+        ClanActivityReport.member_roster.is_not(None),
+        ClanActivityReport.report_date.between(cutoff, today),
     ).order_by(ClanActivityReport.report_date).all()
 
     return private_response({
@@ -49,6 +60,8 @@ def clan_activity():
             "date": latest.report_date.isoformat(),
             "collected_at": latest.collected_at.isoformat(),
             "roster_count": latest.roster_count,
+            "linked_members": len(latest.member_roster["members"]),
+            "unlinked_accounts": latest.member_roster["unlinked_accounts"],
             "fresh_snapshots": latest.fresh_snapshots,
             "windows": latest.windows,
         },
@@ -56,4 +69,5 @@ def clan_activity():
             {"date": day.isoformat(), "active_7": active_7, "active_30": active_30}
             for day, active_7, active_30 in history
         ],
+        "comparison": comparison,
     })

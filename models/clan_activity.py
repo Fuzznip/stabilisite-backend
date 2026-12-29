@@ -11,6 +11,7 @@ class ClanActivitySnapshot(db.Model):
     player_id = db.Column(db.Integer, primary_key=True)
     observed_at = db.Column(db.DateTime(timezone=True), primary_key=True)
     metrics = db.Column(JSONB, nullable=False)
+    link_observed_at = db.Column(db.DateTime(timezone=True))
 
 
 class ClanActivityReport(db.Model):
@@ -21,3 +22,16 @@ class ClanActivityReport(db.Model):
     roster_count = db.Column(db.Integer, nullable=False)
     fresh_snapshots = db.Column(db.Integer, nullable=False)
     windows = db.Column(JSONB, nullable=False)
+    member_roster = db.Column(JSONB)
+
+
+class ClanActivityInterval(db.Model):
+    """Comparable WOM snapshots recorded under the same account ownership."""
+
+    __tablename__ = "clan_activity_intervals"
+
+    player_id = db.Column(db.Integer, primary_key=True)
+    observed_at = db.Column(db.DateTime(timezone=True), primary_key=True, index=True)
+    previous_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    member_id = db.Column(db.String(36), nullable=False, index=True)
+    gains = db.Column(JSONB, nullable=False)

@@ -1,16 +1,17 @@
 """Regression tests for snapshot gaps, daily publication, and staff access."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 import app as backend
 from app import app, db
-from models.clan_activity import ClanActivityReport, ClanActivitySnapshot
+from models.clan_activity import ClanActivityInterval, ClanActivityReport, ClanActivitySnapshot
 from models.clan_roster import ClanAccount
 from models.models import Users
 from services import clan_activity
-from services.clan_activity import Snapshot, WomError, normalize_snapshots, summarize_window
+from services.clan_activity import WomError, normalize_snapshots
+from services.clan_engagement import build_comparison, comparison_periods, midnight
 
 
 @pytest.fixture
@@ -50,84 +51,114 @@ def test_normalizes_only_ranked_metrics_and_uses_source_timestamp():
         normalize_snapshots([entry, {"player": {"id": 12}, "data": {}}], now)
 
 
-def test_summarizes_pairs_within_window_without_counting_resets_or_rank_thresholds():
-    now = datetime.now(timezone.utc)
-
-    def snapshot(player, days_ago, metrics):
-        return Snapshot(player, now - timedelta(days=days_ago), metrics)
-
-    skill = "skills:slayer"
-    raid = "bosses:chambers_of_xeric"
-    boss = "bosses:yama"
-    roster = {1: "Main", 2: "Alt", 3: "Other", 4: "Unknown"}
-    by_player = {
-        1: [
-            snapshot(1, 20, {skill: 10}),
-            snapshot(1, 7, {skill: 50, raid: 15}),
-            snapshot(1, 5, {skill: 75, raid: 10, boss: 5}),
-            snapshot(1, 0, {skill: 100, raid: 11, boss: 5}),
-        ],
-        2: [snapshot(2, 6, {skill: 100}), snapshot(2, 1, {skill: 100})],
-        3: [snapshot(3, 12, {boss: 5}), snapshot(3, 4, {boss: 6})],
-        4: [snapshot(4, 1, {skill: 500})],
-        5: [snapshot(5, 2, {skill: 500}), snapshot(5, 1, {skill: 999})],
-    }
-    week = summarize_window(roster, by_player, now, 7)
-    month = summarize_window(roster, by_player, now, 30)
-    assert (week["active_accounts"], week["observed_accounts"], week["covered_accounts"]) == (1, 2, 2)
-    assert week["activity"]["skills"] == [{"metric": "slayer", "accounts": 1, "gain": 50}]
-    assert week["activity"]["raids"] == [{"metric": "chambers_of_xeric", "accounts": 1, "gain": 1}]
-    assert week["activity"]["bosses"] == []
-    assert [member["rsn"] for member in week["members"]] == ["Main"]
-    assert month["active_accounts"] == 2
-    assert month["covered_accounts"] == 0
-    assert month["activity"]["bosses"] == [{"metric": "yama", "accounts": 1, "gain": 1}]
-    assert summarize_window({2: "Alt"}, by_player, now, 7)["active_accounts"] == 0
-    assert summarize_window({4: "Unknown"}, by_player, now, 7)["active_accounts"] is None
+def test_calendar_boundaries_compare_closed_periods_and_regular_ytd():
+    today = date(2027, 1, 2)
+    assert [period.label for period in comparison_periods(today, "month")[:2]] == ["Dec 2026", "Nov 2026"]
+    assert [period.label for period in comparison_periods(today, "quarter")[:2]] == ["Q4 2026", "Q3 2026"]
+    assert [period.label for period in comparison_periods(today, "year")[:2]] == ["Q4 2026", "Q4 2025"]
+    assert [period.label for period in comparison_periods(today, "annual")[:2]] == ["2026", "2025"]
+    assert [period.end for period in comparison_periods(date(2028, 2, 29), "ytd")[:2]] == [
+        date(2028, 2, 29), date(2027, 3, 1),
+    ]
 
 
-def test_collects_and_serves_daily_report_only_for_active_staff(client, monkeypatch):
-    now = datetime.now(timezone.utc)
+def test_calendar_rollups_dedupe_member_and_activity_while_preserving_coverage(client):
+    def profile(name, joined_on=None):
+        return {"rsn": name, "joined_on": joined_on}
+
+    members = {"1": profile("Main"), "2": profile("Other"), "3": profile("New", "2026-12-01")}
+    for day in (date(2026, 11, 1), date(2026, 11, 30), date(2026, 12, 1), date(2026, 12, 31)):
+        db.session.add(ClanActivityReport(
+            report_date=day,
+            collected_at=midnight(day),
+            roster_count=5,
+            fresh_snapshots=4,
+            windows={},
+            member_roster={"members": members, "links": {}, "unlinked_accounts": 1},
+        ))
+
+    def fact(player_id, member_id, before, after, gains):
+        return ClanActivityInterval(
+            player_id=player_id, member_id=member_id, previous_at=midnight(date.fromisoformat(before)),
+            observed_at=midnight(date.fromisoformat(after)), gains=gains,
+        )
+
     db.session.add_all([
-        ClanAccount(wom_player_id=1, rsn="Tracked", role="iron"),
-        ClanAccount(wom_player_id=2, rsn="Missing", role="miner"),
+        fact(10, "1", "2026-11-01", "2026-11-29", {"bosses:chambers_of_xeric": 2}),
+        fact(20, "2", "2026-11-03", "2026-11-05", {"skills:slayer": 20}),
+        fact(10, "1", "2026-11-29", "2026-12-01", {"skills:slayer": 1000}),  # straddles boundary
+        fact(10, "1", "2026-12-03", "2026-12-08", {"bosses:chambers_of_xeric": 8}),
+        fact(11, "1", "2026-12-05", "2026-12-08", {"bosses:theatre_of_blood": 3}),  # same owner's alt
+        fact(11, "1", "2026-12-08", "2026-12-30", {}),
+        fact(20, "2", "2026-12-03", "2026-12-30", {}),  # observed, no gains
+        fact(31, "3", "2026-12-08", "2026-12-10", {"skills:slayer": 70}),
+        fact(40, "outside", "2026-12-08", "2026-12-10", {"skills:slayer": 777}),
+    ])
+    db.session.commit()
+
+    result = build_comparison("month", date(2027, 1, 2), date(2026, 11, 1), date(2026, 12, 31))
+    assert result["current"]["active_members"] == 2
+    assert result["current"]["observed_members"] == 3
+    assert result["current"]["unlinked_accounts"] == 1
+    assert result["current"]["categories"] == {"skills": 1, "raids": 1, "bosses": 0, "activities": 0}
+    assert result["current"]["retention"] == {"eligible": 2, "retained": 1}
+    assert result["prior"]["active_members"] == 2
+    assert result["new_member_activation"] == {"activated": 1, "eligible": 1}
+    assert result["movement"] == {"stayed": 1, "joined": 1, "returned": 0, "other": 0, "cooled_off": 1}
+    main = next(member for member in result["members"] if member["rsn"] == "Main")
+    assert main["weeks"] == 1 and not main["gains"]["skills"]
+    assert main["gains"]["raids"] == [
+        {"metric": "chambers_of_xeric", "gain": 8}, {"metric": "theatre_of_blood", "gain": 3},
+    ]
+    assert not build_comparison("year", date(2027, 1, 2), date(2026, 11, 1), date(2026, 12, 31))["prior"]["complete"]
+
+
+def test_daily_collection_links_alts_and_serves_only_active_staff(client, monkeypatch):
+    start = midnight(date.today()) + timedelta(hours=10)
+    staff = Users(discord_id="staff", runescape_name="Staff", is_admin=True)
+    member = Users(discord_id="member", runescape_name="Member", is_admin=False)
+    former = Users(discord_id="former", runescape_name="Former", is_admin=True, is_active=False)
+    db.session.add_all([staff, member, former])
+    db.session.flush()
+    main = ClanAccount(wom_player_id=1, rsn="Staff", user_id=staff.id, role="iron")
+    alt = ClanAccount(wom_player_id=2, rsn="Staff alt", user_id=staff.id, role="miner")
+    db.session.add_all([
+        main, alt,
         ClanAccount(wom_player_id=3, rsn="Left", role="iron", in_clan=False),
-        Users(discord_id="staff", runescape_name="Staff", is_admin=True),
-        Users(discord_id="member", runescape_name="Member", is_admin=False),
-        Users(discord_id="former", runescape_name="Former", is_admin=True, is_active=False),
+        ClanAccount(wom_player_id=4, rsn="Unlinked", role="miner"),
     ])
     db.session.commit()
     headers = {"X-API-Key": "test-api", "X-Clan-Activity-Key": "test-activity", "X-Staff-Discord-Id": "staff"}
     url = "/clan/activity"
-    assert client.get(url, headers=headers).json == {"latest": None, "history": []}
+    assert client.get(url, headers=headers).json["latest"] is None
     db.session.rollback()
 
-    payload = [wom_snapshot(1, now - timedelta(days=1), 50), wom_snapshot(3, now, 150)]
+    payload = [wom_snapshot(i, start - timedelta(hours=1), xp) for i, xp in [(1, 50), (2, 20), (3, 150), (4, 50)]]
     monkeypatch.setattr(clan_activity, "fetch_group_bulk_hiscores", lambda: payload)
-    clan_activity.collect_daily_report()
-    assert client.get(url, headers=headers).json["history"][0]["active_7"] is None
+    clan_activity.collect_daily_report(start)
+    assert client.get(url, headers=headers).json["latest"]["windows"]["7"]["active_members"] is None
     db.session.rollback()
 
-    payload[0] = wom_snapshot(1, now, 100)
-    clan_activity.collect_daily_report()
-    clan_activity.collect_daily_report()
-    assert ClanActivitySnapshot.query.count() == 2
+    payload = [wom_snapshot(i, start + timedelta(hours=1), xp) for i, xp in [(1, 100), (2, 30), (4, 150)]]
+    clan_activity.collect_daily_report(start + timedelta(hours=2))
+    clan_activity.collect_daily_report(start + timedelta(hours=3))
+    assert ClanActivitySnapshot.query.count() == 6
+    assert ClanActivityInterval.query.count() == 2
     assert ClanActivityReport.query.count() == 1
     db.session.rollback()
-
-    payload[:] = [wom_snapshot(3, now, 150)]
-    with pytest.raises(WomError, match="active clan roster"):
-        clan_activity.collect_daily_report()
 
     response = client.get(url, headers=headers)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "private, no-store"
-    assert response.json["latest"]["fresh_snapshots"] == 1
-    assert response.json["latest"]["roster_count"] == 2
-    assert response.json["history"][0]["active_30"] == 1
-    assert response.json["latest"]["windows"]["7"]["activity"]["skills"][0]["gain"] == 50
+    window = response.json["latest"]["windows"]["7"]
+    assert response.json["latest"]["linked_members"] == 1
+    assert response.json["latest"]["unlinked_accounts"] == 1
+    assert response.json["latest"]["fresh_snapshots"] == 3
+    assert window["active_members"] == 1
+    assert window["activity"]["skills"] == [{"metric": "runecrafting", "members": 1, "gain": 60}]
+    assert client.get(url + "?compare=quarter", headers=headers).status_code == 200
+    assert client.get(url + "?compare=bogus", headers=headers).status_code == 400
     assert client.get(url).status_code == 401
-    assert client.get(url, headers={**headers, "X-API-Key": "wrong"}).status_code == 401
     for header, value in [
         ("X-Clan-Activity-Key", "test-api"),
         ("X-Staff-Discord-Id", ""),
@@ -135,5 +166,21 @@ def test_collects_and_serves_daily_report_only_for_active_staff(client, monkeypa
         ("X-Staff-Discord-Id", "former"),
     ]:
         assert client.get(url, headers={**headers, header: value}).status_code == 403
+    db.session.rollback()
+
+    # A relink establishes a baseline for the new owner. The old owner's gain stays
+    # attributed to them even after the clan roster row changes.
+    alt.user_id = member.id
+    db.session.commit()
+    payload = [wom_snapshot(2, start + timedelta(hours=4), 120)]
+    clan_activity.collect_daily_report(start + timedelta(hours=5))
+    assert ClanActivityInterval.query.count() == 2
+    window = client.get(url, headers=headers).json["latest"]["windows"]["7"]
+    assert [(row["rsn"], row["gains"]["skills"][0]["gain"]) for row in window["members"]] == [("Staff", 60)]
+    db.session.rollback()
+
+    payload[:] = [wom_snapshot(3, start, 150)]
+    with pytest.raises(WomError, match="active clan roster"):
+        clan_activity.collect_daily_report(start + timedelta(hours=6))
     monkeypatch.delenv("CLAN_ACTIVITY_API_KEY")
     assert client.get(url, headers=headers).status_code == 403

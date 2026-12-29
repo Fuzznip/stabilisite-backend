@@ -11,10 +11,18 @@ Staff can open **Clan roster → Clan activity** at `/clan/activity`. The site u
 
 ## Reading the report
 
-- Each window counts in-clan OSRS accounts, including alts. The report uses the roster as it stood at that refresh. The trend keeps those historical reports even if the roster changes.
+- Each rolling window counts linked Stability members on the roster at the refresh. The trend keeps those historical reports even if the roster changes.
 - Activity means a positive change in ranked skill XP, boss or raid kill count, or hiscores activity score. The job compares adjacent snapshots whose WOM timestamps both fall inside the window. A gap between snapshots cannot be assigned to a particular play date. Unranked counters, overall XP, and the clue total are skipped. Individual clue tier gains are counted.
 - A comparable account has at least one pair sharing a ranked counter. Near-both-ends coverage means the first comparable snapshot is within 36 hours of the window's start and the last is within 36 hours of the refresh. Fresh snapshot coverage counts the roster accounts whose latest usable source snapshot is at most 36 hours old.
 - The first refresh establishes a baseline. Counts appear when a later refresh brings new comparable snapshots, and the 7- and 30-day windows fill over time. The collector does one bulk read and relies on Wise Old Man's existing player updates. The dashboard measures recorded progress and has no login or concurrent-player data.
 - Reports and snapshots stay in PostgreSQL. The chart shows the latest 30 daily reports, with gaps for missing days and unavailable counts. A failed refresh leaves the last published report in place. The page flags reports older than 36 hours.
 
 [Wise Old Man group endpoint](https://docs.wiseoldman.net/api/groups/group-endpoints#get-group-bulk-hiscores) · [Railway cron jobs](https://docs.railway.com/cron-jobs)
+
+## Member and calendar reports
+
+- The daily refresh records the current roster and known links to Stability site users. It attributes comparable Wise Old Man snapshots to the recorded account owner. Linked mains and alts count once per person, including in each activity category. Accounts without a link stay in the account coverage count and are excluded from member totals.
+- Month and quarter views use completed UTC calendar periods. Year over year defaults to the same completed quarter in the prior year. It also offers completed calendar years and YTD through the last completed UTC day. Changes appear once each side has comparable snapshots and recorded roster coverage near the period endpoints.
+- Participation is active linked members divided by linked members with comparable snapshots. Retention looks at the immediately preceding matching period. Eligible prior active members are still on the recorded roster at the latest capture near the current period end and have usable observations near both ends of their current membership window.
+- The member view uses the source date of the latest gain snapshot and counts weeks in which WOM recorded gains. Quarter consistency counts months with a positive pair of observations wholly inside that month. First-30-day activation uses recorded site join dates and counts only new members with comparable evidence inside their first 30 days.
+- Membership mappings are forward-looking. After this migration, the first refresh starts member history, even if the earlier account-only collector has already run. Previously captured account-only reports remain in the database. The staff page skips them when displaying member trends. Rolling member windows populate first, and calendar comparisons become available as both periods accumulate evidence.
