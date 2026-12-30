@@ -3,6 +3,7 @@ from flask import request, jsonify
 from models.new_events import Tile, Task, Challenge, Trigger, Team, TileStatus, TaskStatus, ChallengeStatus, ChallengeProof, Action
 from models.models import Users
 from services.crud_service import CRUDService
+from services.event_test import event_teams
 from helper.helpers import ModelEncoder
 import json
 import logging
@@ -140,7 +141,7 @@ def get_tile_progress(tile_id):
     triggers_by_id = {t.id: t for t in all_triggers}
 
     # Get all teams for this event
-    teams = Team.query.filter_by(event_id=tile.event_id).order_by(Team.points.desc()).all()
+    teams = event_teams(tile.event_id).order_by(Team.points.desc()).all()
     team_ids = [team.id for team in teams]
 
     # Get all tile statuses in one query
