@@ -129,16 +129,10 @@ def finish_due_tests():
             finish(event.id)
 
 
-def wipe_if_ended(event_id):
-    """For a drop that was still being scored while its test ended."""
-    event = Event.query.filter_by(id=event_id).populate_existing().first()
-    if event and not event.test_started_at and datetime.now(timezone.utc) < event.start_date:
-        _wipe(event_id)
-        db.session.commit()
-
-
 def _wipe(event_id):
     """Everything teams earned. The saved actions stay as history, but no longer count for anything."""
+    # Waits for drops being scored right now, so their results are wiped too.
+    db.session.query(Team.id).filter_by(event_id=event_id).order_by(Team.id).with_for_update().all()
     Team.query.filter_by(event_id=event_id, is_test=True).delete(synchronize_session=False)
     team_ids = [row[0] for row in db.session.query(Team.id).filter_by(event_id=event_id)]
     for model in (ChallengeStatus, TaskStatus, TileStatus, BingoPlatinumAward):

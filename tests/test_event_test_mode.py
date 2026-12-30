@@ -5,6 +5,8 @@ conftest.py drops the new_stability schema in whatever database DATABASE_URL
 points at, so this file refuses to run unless that is a *_test database.
 """
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -187,16 +189,30 @@ def test_real_results_survive_the_real_start(event):
 
 def test_a_drop_still_scoring_when_the_test_ends_is_wiped(event, monkeypatch):
     start(event)
-    original = bingo._task_notifications
+    event_id, scoring, ending = event.id, threading.Event(), threading.Event()
+    db.session.commit()
+    original = bingo.process_submission_for_team
 
-    def end_meanwhile(*args):
-        event_test.finish(event.id)
-        db.session.add(TileStatus(team_id=Team.query.one().id, tile_id=Tile.query.one().id, tasks_completed=1))
-        db.session.commit()
+    def slow(*args):
+        scoring.set()
+        ending.wait(5)
+        time.sleep(0.5)  # finish() is now waiting for this drop
         return original(*args)
-    monkeypatch.setattr(bingo, "_task_notifications", end_meanwhile)
-    submit()
-    assert results() == [0] * 5
+    monkeypatch.setattr(bingo, "process_submission_for_team", slow)
+
+    def in_app(work):
+        with app.app_context():
+            work()
+    drop = threading.Thread(target=in_app, args=(submit,))
+    drop.start()
+    assert scoring.wait(5)
+    end_it = threading.Thread(target=in_app, args=(lambda: event_test.finish(event_id),))
+    end_it.start()
+    ending.set()
+    drop.join(10)
+    end_it.join(10)
+    assert Action.query.count() >= 1
+    assert results() == [0] * 5 and Team.query.one().points == 0
 
 
 def test_refuses_what_could_harm_a_real_event(event):

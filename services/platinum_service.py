@@ -60,7 +60,7 @@ def is_unlocked(platinum: BingoPlatinum, grid: list[list[int]]) -> bool:
 
 
 def award_completed(platinums: list[BingoPlatinum], team: Team, grid: list[list[int]]) -> list[BingoPlatinum]:
-    """Pay out every platinum that is unlocked and complete but not awarded yet."""
+    """Pay out every platinum that is unlocked and complete but not awarded yet. The caller commits."""
     candidates = [p for p in platinums if is_unlocked(p, grid)]
     if not candidates:
         return []
@@ -85,7 +85,6 @@ def award_completed(platinums: list[BingoPlatinum], team: Team, grid: list[list[
                 {"pts": p.points, "team_id": str(team.id)},
             )
             awarded.append(p)
-    db.session.commit()
     return awarded
 
 

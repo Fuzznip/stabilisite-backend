@@ -3,7 +3,8 @@ from app import db
 from event_handlers.event_handler import EventSubmission, NotificationField, NotificationResponse, NotificationAuthor
 from helper.user_lookup import resolve_user
 from models.models import Users
-from services import event_test, platinum_service
+from services import platinum_service
+from services.actions import resolve_action
 from services.event_test import event_teams, running_bingo
 from models.new_events import (
     Event, Team, TeamMember, Action, Trigger, Tile, Task, Challenge,
@@ -125,7 +126,7 @@ def update_challenge_progress(team: Team, task: Task | None, challenge: Challeng
         # Update parent on every submission since this child never "completes"
         return update_parent_challenge_progress(team, task, challenge)
 
-    db.session.commit()
+    db.session.flush()
     return False
 
 
@@ -186,7 +187,7 @@ def update_parent_challenge_progress(team: Team, task: Task | None, child_challe
     # Check if parent challenge is now complete
     if total_children_value >= parent_challenge.quantity and not parent_status.completed:
         parent_status.completed = True
-        db.session.commit()
+        db.session.flush()
 
         # Check if parent has a parent (grandparent structure)
         if parent_challenge.parent_challenge_id:
@@ -196,7 +197,7 @@ def update_parent_challenge_progress(team: Team, task: Task | None, child_challe
             # No grandparent, check if this completes the task
             return check_and_update_task_completion(team, task)
 
-    db.session.commit()
+    db.session.flush()
     return False
 
 
@@ -209,7 +210,7 @@ def check_and_update_task_completion(team: Team, task: Task | None) -> bool:
     """
     # Platinum challenges hang off a line, not a task; platinum_service awards them
     if task is None:
-        db.session.commit()
+        db.session.flush()
         return False
 
     # Get task status
@@ -253,7 +254,7 @@ def check_and_update_task_completion(team: Team, task: Task | None) -> bool:
         if all_complete:
             task_status.completed = True
             update_tile_status(team, task.tile_id)
-            db.session.commit()
+            db.session.flush()
             return True
     else:
         # OR logic: any top-level challenge can complete the task
@@ -262,10 +263,10 @@ def check_and_update_task_completion(team: Team, task: Task | None) -> bool:
             if s and s.completed:
                 task_status.completed = True
                 update_tile_status(team, task.tile_id)
-                db.session.commit()
+                db.session.flush()
                 return True
 
-    db.session.commit()
+    db.session.flush()
     return False
 
 
@@ -303,12 +304,33 @@ def update_tile_status(team: Team, tile_id: str):
         {"team_id": str(team.id)}
     )
 
-    db.session.commit()
+    db.session.flush()
 
 
 def count_lines(grid: list[list[int]]) -> int:
     """Completed lines on a board, counting each medal level of a line separately."""
     return sum(min(row) for row in grid) + sum(min(column) for column in zip(*grid))
+
+
+def _lock_team(team: Team, event: Event, testing: bool) -> bool:
+    """Score one submission per team at a time, until this one commits.
+
+    Two at once would each work out a shared goal without seeing the other's
+    drop. False when the test this submission belongs to ended while waiting:
+    ending one takes the same locks before it wipes.
+    """
+    locked = db.session.query(Team.id).filter_by(id=team.id).with_for_update().first()
+    if not testing:
+        return locked is not None
+    db.session.refresh(event)
+    return locked is not None and event.test_started_at is not None
+
+
+def _event_challenge_ids(event: Event) -> list:
+    tasks = (db.session.query(Challenge.id).join(Task, Task.id == Challenge.task_id)
+             .join(Tile, Tile.id == Task.tile_id).filter(Tile.event_id == event.id))
+    trees = platinum_service.load_trees(platinum_service.event_platinums([event.id]))
+    return [row[0] for row in tasks] + [c.id for tree in trees.values() for c in tree]
 
 
 def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
@@ -327,37 +349,22 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
         logging.warning(f"User not found for submission: rsn={submission.rsn}, discord_id={submission.id}")
         return []
 
-    # Idempotency check: if a request_id is provided, reject if already processed
-    if submission.request_id:
-        existing_action = Action.query.filter_by(request_id=submission.request_id).first()
-        if existing_action:
-            logging.warning(
-                f"[BINGO] DUPLICATE DETECTED: request_id={submission.request_id!r} already processed "
-                f"(action_id={existing_action.id}). Skipping."
-            )
-            return []
-
-    # Check if user is a team member in this event
     team = event_teams(event.id).join(TeamMember).filter(TeamMember.user_id == user.id).first()
+    if team and not _lock_team(team, event, testing):
+        logging.info(f"[BINGO] The test ended before {submission.trigger!r} was scored, skipping")
+        db.session.rollback()
+        return []
 
-    # Create Action object (new event system)
-    action = Action(
-        player_id=user.id,
-        type=submission.type,
-        name=submission.trigger,
-        source=submission.source,
-        quantity=submission.quantity,
-        value=submission.totalValue,
-        date=datetime.now(timezone.utc),
-        request_id=submission.request_id,
-        party=submission.party
-    )
-    db.session.add(action)
-    db.session.commit()
-    logging.info(f"[BINGO] Action created: id={action.id}, player={user.runescape_name}, trigger={submission.trigger!r}, team={team.name if team else 'none'}")
+    # Other events see the same submission first and may have saved it already.
+    action, already_scored = resolve_action(submission, user, datetime.now(timezone.utc), _event_challenge_ids(event))
+    if already_scored:
+        logging.warning(f"[BINGO] duplicate request_id={submission.request_id!r}, skipping")
+        db.session.rollback()
+        return []
 
     if not team:
         logging.info(f"User {submission.rsn} (ID: {submission.id}) is not a participant in the Bingo event.")
+        db.session.commit()
         return []
 
     # Process the submission for this team
@@ -378,12 +385,13 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
         _task_notifications(event, team, completed_task_tile_indices, count_lines(grid) - count_lines(grid_before))
         + _platinum_notifications(event, team, unlocked, awarded)
     )
+    # Everything above is saved together or not at all.
+    db.session.commit()
     if not testing:
         return notifications
 
     # A test only posts to its own thread, never to the event's.
     thread_id = event.test_thread_id
-    event_test.wipe_if_ended(event.id)
     for notification in notifications:
         notification.threadId = thread_id
     return notifications if thread_id else []
@@ -420,7 +428,6 @@ def _task_notifications(event: Event, team: Team, completed_task_tile_indices: l
             text("UPDATE new_stability.teams SET points = points + :pts, updated_at = NOW() WHERE id = :team_id"),
             {"pts": bingo_count * 15, "team_id": str(team.id)}
         )
-        db.session.commit()
 
     # Refresh team to get accurate points after atomic updates
     db.session.refresh(team)

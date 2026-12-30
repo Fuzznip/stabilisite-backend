@@ -8,10 +8,11 @@ from event_handlers.event_handler import (
 )
 from helper.user_lookup import resolve_user
 from models.new_events import (
-    Action, Challenge, ChallengeProof, ChallengeStatus,
+    Challenge, ChallengeProof, ChallengeStatus,
     Event, EventLog, Region, Team, TeamMember,
     Territory, Trigger,
 )
+from services.actions import resolve_action
 from services.conquest_service import (
     broadcast_delta,
     check_green_log,
@@ -41,27 +42,6 @@ def conquest_handler(submission: EventSubmission) -> list[NotificationResponse]:
     if not user:
         logging.warning(f"[CONQUEST] user not found: rsn={submission.rsn}, discord_id={submission.id}")
         return []
-
-    # Idempotency guard
-    if submission.request_id:
-        if Action.query.filter_by(request_id=submission.request_id).first():
-            logging.warning(f"[CONQUEST] duplicate request_id={submission.request_id!r}, skipping")
-            return []
-
-    # Record action
-    action = Action(
-        player_id=user.id,
-        type=submission.type,
-        name=submission.trigger,
-        source=submission.source,
-        quantity=submission.quantity,
-        value=submission.totalValue,
-        date=now,
-        request_id=submission.request_id,
-        party=submission.party,
-    )
-    db.session.add(action)
-    db.session.flush()
 
     # Resolve team membership
     team_member = TeamMember.query.join(Team).filter(
@@ -109,6 +89,12 @@ def conquest_handler(submission: EventSubmission) -> list[NotificationResponse]:
     leaf_challenges = [
         c for c in root_challenges + children + grandchildren if c.trigger_id
     ]
+
+    # Bingo sees the same submission first and may have saved it already.
+    action, already_scored = resolve_action(submission, user, now, [c.id for c in leaf_challenges])
+    if already_scored:
+        logging.warning(f"[CONQUEST] duplicate request_id={submission.request_id!r}, skipping")
+        return []
 
     trigger_ids = list({c.trigger_id for c in leaf_challenges})
     triggers = Trigger.query.filter(Trigger.id.in_(trigger_ids)).all() if trigger_ids else []
