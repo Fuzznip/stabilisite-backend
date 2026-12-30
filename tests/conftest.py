@@ -2,6 +2,12 @@
 Pytest configuration file
 This runs once before all tests to set up the database schema
 """
+import os
+
+# Event handlers write drops to Firestore. A developer's .env has live credentials,
+# and load_dotenv does not override a variable that is already set.
+os.environ["FIREBASE_CREDENTIALS"] = ""
+
 import pytest
 from app import app, db
 from sqlalchemy import text
