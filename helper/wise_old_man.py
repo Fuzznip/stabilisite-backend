@@ -1,4 +1,4 @@
-"""Reads the clan's member list from the Wise Old Man API.
+"""Reads the clan's member list and competitions from the Wise Old Man API.
 
 Wise Old Man only knows what the clan last synced to it from the in-game
 RuneLite plugin, so the list is as fresh as the last sync, not live.
@@ -22,17 +22,21 @@ class WomMember(TypedDict):
     role: str
 
 
+def _headers() -> dict:
+    headers = {"User-Agent": USER_AGENT}
+    if os.getenv("WOM_API_KEY"):
+        headers["x-api-key"] = os.getenv("WOM_API_KEY")
+    return headers
+
+
 def fetch_group_members() -> Optional[List[WomMember]]:
     """Every member of the group WOM_GROUP_ID. None when no group is configured."""
     group_id = os.getenv("WOM_GROUP_ID")
     if not group_id:
         return None
 
-    headers = {"User-Agent": USER_AGENT}
-    if os.getenv("WOM_API_KEY"):
-        headers["x-api-key"] = os.getenv("WOM_API_KEY")
     try:
-        response = requests.get(f"{WOM_API}/groups/{group_id}", headers=headers, timeout=30)
+        response = requests.get(f"{WOM_API}/groups/{group_id}", headers=_headers(), timeout=30)
         response.raise_for_status()
         return [
             {
@@ -44,3 +48,40 @@ def fetch_group_members() -> Optional[List[WomMember]]:
         ]
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as error:
         raise WomError(f"Wise Old Man group {group_id} could not be read ({type(error).__name__})") from error
+
+
+class WomGain(TypedDict):
+    player_id: int
+    rsn: str
+    gained: int
+
+
+def fetch_competition_gains(competition_id: str, metric: str) -> List[WomGain]:
+    """XP each participant has gained in one skill since the competition started."""
+    try:
+        response = requests.get(
+            f"{WOM_API}/competitions/{competition_id}", params={"metric": metric}, headers=_headers(), timeout=30,
+        )
+        response.raise_for_status()
+        return [
+            {
+                "player_id": participation["player"]["id"],
+                "rsn": participation["player"]["displayName"],
+                "gained": participation["progress"]["gained"],
+            }
+            for participation in response.json()["participations"]
+        ]
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as error:
+        raise WomError(f"Wise Old Man competition {competition_id} could not be read ({type(error).__name__})") from error
+
+
+def request_competition_update(competition_id: str, verification_code: str) -> None:
+    """Ask Wise Old Man to refresh every participant. It does so in its own time."""
+    try:
+        response = requests.post(
+            f"{WOM_API}/competitions/{competition_id}/update-all",
+            json={"verificationCode": verification_code}, headers=_headers(), timeout=30,
+        )
+        response.raise_for_status()
+    except requests.exceptions.RequestException as error:
+        raise WomError(f"Wise Old Man competition {competition_id} could not be refreshed ({type(error).__name__})") from error

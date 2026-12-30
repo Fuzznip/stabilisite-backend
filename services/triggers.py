@@ -50,7 +50,7 @@ def triggers_for_events(event_ids: list) -> list[Trigger]:
         return []
 
     trigger_ids: set = set()
-    for resolve in (_bingo_trigger_ids, _conquest_trigger_ids, _botw_trigger_ids, _clog_trigger_ids, _raids_trigger_ids):
+    for resolve in (_bingo_trigger_ids, _platinum_trigger_ids, _conquest_trigger_ids, _botw_trigger_ids, _clog_trigger_ids, _raids_trigger_ids):
         trigger_ids.update(resolve(event_ids))
 
     if not trigger_ids:
@@ -69,6 +69,15 @@ def _bingo_trigger_ids(event_ids: list) -> set:
         .all()
     )
     return {r[0] for r in rows}
+
+
+def _platinum_trigger_ids(event_ids: list) -> set:
+    """Bingo platinum → root challenge → groups and leaves, any depth."""
+    from services.platinum_service import event_platinums, load_trees
+    return {
+        c.trigger_id for tree in load_trees(event_platinums(event_ids)).values()
+        for c in tree if c.trigger_id
+    }
 
 
 def _conquest_trigger_ids(event_ids: list) -> set:
