@@ -4,6 +4,7 @@ from flask import request, jsonify
 from models.new_events import Event, DailyRiddle, DailyRiddleSolution, TeamMember
 from models.models import Users
 from services.crud_service import CRUDService
+from services.event_test import event_teams, finish_due_tests
 from helper.helpers import ModelEncoder
 import json
 import logging
@@ -11,6 +12,7 @@ import logging
 @app.route("/v2/events", methods=['GET'])
 def get_events_v2():
     """Get all events with optional filtering and pagination"""
+    finish_due_tests()
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 50, type=int)
     order_by = request.args.get('order_by', '-created_at')
@@ -86,6 +88,7 @@ def get_active_event():
 @app.route("/v2/events/<id>", methods=['GET'])
 def get_event(id):
     """Get a single event by ID"""
+    finish_due_tests()
     from models.new_events import Team, Tile, TeamMember
     from models.models import Users
 
@@ -94,7 +97,7 @@ def get_event(id):
         return jsonify({'error': 'Event not found'}), 404
 
     # Get related teams and tiles
-    teams = Team.query.filter_by(event_id=id).order_by(Team.points.desc()).all()
+    teams = event_teams(id).order_by(Team.points.desc()).all()
     tiles = Tile.query.filter_by(event_id=id).order_by(Tile.index).all()
 
     response = event.serialize()

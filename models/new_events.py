@@ -19,6 +19,8 @@ class Event(db.Model, Serializer):
     end_date = db.Column(db.DateTime(timezone=True), nullable=False)
     release_date = db.Column(db.DateTime(timezone=True), nullable=True)  # When the event becomes publicly visible
     thread_id = db.Column(db.String(255))  # Discord thread ID for notifications
+    test_started_at = db.Column(db.DateTime(timezone=True))  # Set while the event is being tested, see services/event_test.py
+    test_thread_id = db.Column(db.String(255))  # Where a test posts instead of thread_id
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
@@ -50,6 +52,7 @@ class Team(db.Model, Serializer):
     image_url = db.Column(db.String(512))
     color = db.Column(db.String(7), nullable=True)
     points = db.Column(db.Integer, nullable=False, default=0)
+    is_test = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())  # Removed when the event's test ends
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
@@ -422,6 +425,62 @@ class BotwBoss(db.Model, Serializer):
 
     # Relationships
     challenge = db.relationship('Challenge', backref=db.backref('botw_boss', uselist=False))
+
+    def serialize(self):
+        return Serializer.serialize(self)
+
+
+# =========================================
+# BINGO PLATINUM MODELS
+# =========================================
+
+class BingoPlatinum(db.Model, Serializer):
+    """An extra challenge on one bingo line, or on the whole board (the blackout).
+
+    challenge_id anchors a challenge tree the way Territory.challenge_id does, so
+    its challenges have no task. Progress counts from the start of the event, but
+    a team is only awarded the platinum once every tile it covers is silver.
+    """
+    __tablename__ = 'bingo_platinums'
+    __table_args__ = (
+        db.UniqueConstraint('event_id', 'kind', 'line_index', name='bingo_platinums_unique_line_per_event'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.events.id', ondelete='CASCADE'), nullable=False)
+    kind = db.Column(db.String(10), nullable=False)  # 'row', 'column' or 'board'
+    line_index = db.Column(db.Integer, nullable=False, default=0)  # 0-4; always 0 for the board
+    name = db.Column(db.String(255), nullable=False)
+    points = db.Column(db.Integer, nullable=False)
+    challenge_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.challenges.id', ondelete='CASCADE'), nullable=False, unique=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    challenge = db.relationship('Challenge')
+
+    def tile_indices(self) -> list[int]:
+        if self.kind == 'row':
+            return [self.line_index * 5 + i for i in range(5)]
+        if self.kind == 'column':
+            return [i * 5 + self.line_index for i in range(5)]
+        return list(range(25))
+
+    def serialize(self):
+        return Serializer.serialize(self)
+
+
+class BingoPlatinumAward(db.Model, Serializer):
+    """A team earned a platinum. The unique constraint is what stops the points being paid twice."""
+    __tablename__ = 'bingo_platinum_awards'
+    __table_args__ = (
+        db.UniqueConstraint('platinum_id', 'team_id', name='bingo_platinum_awards_unique_team'),
+        {'schema': 'new_stability'}
+    )
+
+    id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=db.text('gen_random_uuid()'))
+    platinum_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.bingo_platinums.id', ondelete='CASCADE'), nullable=False)
+    team_id = db.Column(UUID(as_uuid=True), db.ForeignKey('new_stability.teams.id', ondelete='CASCADE'), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.text('NOW()'))
 
     def serialize(self):
         return Serializer.serialize(self)

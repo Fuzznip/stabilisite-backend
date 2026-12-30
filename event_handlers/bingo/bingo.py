@@ -1,53 +1,26 @@
 from datetime import datetime, timezone
 from app import db
-from app import firestore_db
 from event_handlers.event_handler import EventSubmission, NotificationField, NotificationResponse, NotificationAuthor
 from helper.user_lookup import resolve_user
 from models.models import Users
+from services import event_test, platinum_service
+from services.event_test import event_teams, running_bingo
 from models.new_events import (
     Event, Team, TeamMember, Action, Trigger, Tile, Task, Challenge,
     TileStatus, TaskStatus, ChallengeStatus, ChallengeProof
 )
 
 import logging
-import threading
 from sqlalchemy import text
-from sqlalchemy.orm import joinedload
 
 
-def write_to_firestore(submission: EventSubmission, event: Event, action: Action, user: Users, team: Team | None = None):
-    """Write submission to Firestore for backwards compatibility (fire-and-forget)"""
-    # Build the drop dict on the calling thread while SQLAlchemy objects are still valid
-    drop = {
-        "id": str(action.id),
-        "event_id": str(event.id),
-        "rsn": submission.rsn,
-        "discord_id": submission.id,
-        "trigger": submission.trigger,
-        "source": submission.source,
-        "quantity": submission.quantity,
-        "type": submission.type,
-        "value": submission.totalValue,
-        "timestamp": action.date.isoformat() if action.date else None,
-        "img_path": submission.img_path,
-        "player_id": str(user.id),
-        "player_rsn": user.runescape_name,
-    }
-    if team:
-        drop["team_id"] = str(team.id)
-        drop["team_name"] = team.name
-
-    collection_name = f"drops_{event.id}"
-
-    def _write():
-        try:
-            if firestore_db:
-                firestore_db.collection(collection_name).add(drop)
-                logging.info(f"Wrote drop to Firestore for action: {drop['id']}")
-        except Exception as e:
-            logging.exception(f"Failed to write drop to Firestore for action: {drop['id']} : {e}")
-
-    threading.Thread(target=_write, daemon=True).start()
+def trigger_matches(trigger: Trigger | None, submission: EventSubmission) -> bool:
+    """Same name, and the same source unless the trigger has none or is a chat message."""
+    if not trigger or trigger.name.lower() != submission.trigger.lower():
+        return False
+    if trigger.type == "CHAT" or not trigger.source:
+        return True
+    return trigger.source.lower() == (submission.source or "").lower()
 
 
 def process_submission_for_team(event: Event, submission: EventSubmission, team: Team, action: Action) -> list[int]:
@@ -82,25 +55,10 @@ def process_submission_for_team(event: Event, submission: EventSubmission, team:
     for challenge in all_challenges:
         challenges_by_task.setdefault(challenge.task_id, []).append(challenge)
 
-    # Pre-normalize submission values
-    submission_trigger_lower = submission.trigger.lower()
-    submission_source_lower = submission.source.lower() if submission.source else ""
-
     for tile in tiles:
         for task in tasks_by_tile.get(tile.id, []):
             for challenge in challenges_by_task.get(task.id, []):
-                if not challenge.trigger_id:
-                    continue
-
-                trigger = triggers_by_id.get(challenge.trigger_id)
-                if not trigger:
-                    continue
-
-                trigger_name_match = trigger.name.lower() == submission_trigger_lower
-                trigger_source_norm = trigger.source.lower() if trigger.source else ""
-                source_matches = (trigger.type == "CHAT") or (not trigger_source_norm) or (trigger_source_norm == submission_source_lower)
-
-                if trigger_name_match and source_matches:
+                if trigger_matches(triggers_by_id.get(challenge.trigger_id), submission):
                     task_completed = update_challenge_progress(
                         team, task, challenge, action, submission
                     )
@@ -111,7 +69,7 @@ def process_submission_for_team(event: Event, submission: EventSubmission, team:
     return completed_task_tile_indices
 
 
-def update_challenge_progress(team: Team, task: Task, challenge: Challenge, action: Action, submission: EventSubmission) -> bool:
+def update_challenge_progress(team: Team, task: Task | None, challenge: Challenge, action: Action, submission: EventSubmission) -> bool:
     """
     Update progress for a challenge and return True if the task was completed as a result.
 
@@ -171,7 +129,7 @@ def update_challenge_progress(team: Team, task: Task, challenge: Challenge, acti
     return False
 
 
-def update_parent_challenge_progress(team: Team, task: Task, child_challenge: Challenge) -> bool:
+def update_parent_challenge_progress(team: Team, task: Task | None, child_challenge: Challenge) -> bool:
     """
     Update parent challenge progress when a child challenge is completed.
 
@@ -242,13 +200,18 @@ def update_parent_challenge_progress(team: Team, task: Task, child_challenge: Ch
     return False
 
 
-def check_and_update_task_completion(team: Team, task: Task) -> bool:
+def check_and_update_task_completion(team: Team, task: Task | None) -> bool:
     """
     Check if all required challenges for a task are complete and update task status.
 
     Returns:
         bool: True if the task was completed as a result of this check, False otherwise
     """
+    # Platinum challenges hang off a line, not a task; platinum_service awards them
+    if task is None:
+        db.session.commit()
+        return False
+
     # Get task status
     task_status = TaskStatus.query.filter_by(
         team_id=team.id,
@@ -343,59 +306,20 @@ def update_tile_status(team: Team, tile_id: str):
     db.session.commit()
 
 
-def check_bingos_for_completed_tiles(completed_tile_indices: list[int], team: Team, event: Event) -> int:
-    """
-    Check for new bingos caused by the completed tiles.
-    Uses a single batch query with joinedload instead of per-cell queries.
-
-    Returns:
-        Number of new bingos detected
-    """
-    tile_statuses = TileStatus.query.join(Tile).options(
-        joinedload(TileStatus.tile)
-    ).filter(
-        Tile.event_id == event.id,
-        TileStatus.team_id == team.id
-    ).all()
-
-    # Build 5x5 grid of completion levels
-    grid = [[0] * 5 for _ in range(5)]
-    for ts in tile_statuses:
-        if ts.tile:
-            row, col = ts.tile.index // 5, ts.tile.index % 5
-            grid[row][col] = ts.tasks_completed
-
-    bingo_count = 0
-    for idx in completed_tile_indices:
-        row, col = idx // 5, idx % 5
-        completed_tasks = grid[row][col]
-        if completed_tasks == 0:
-            continue
-
-        # Check row: did this tile completing create a row bingo at this level?
-        if min(grid[row]) == completed_tasks:
-            bingo_count += 1
-
-        # Check column: did this tile completing create a column bingo at this level?
-        if min(grid[r][col] for r in range(5)) == completed_tasks:
-            bingo_count += 1
-
-    return bingo_count
+def count_lines(grid: list[list[int]]) -> int:
+    """Completed lines on a board, counting each medal level of a line separately."""
+    return sum(min(row) for row in grid) + sum(min(column) for column in zip(*grid))
 
 
 def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
     """Main handler for bingo event submissions"""
-    now = datetime.now(timezone.utc)
-    event = Event.query.filter(
-        Event.start_date <= now,
-        Event.end_date >= now,
-        Event.type == 'bingo',
-    ).first()
+    event = running_bingo()
 
     if not event:
         logging.info("[BINGO] No active event, skipping")
         return []
 
+    testing = event.test_started_at is not None
     logging.info(f"[BINGO] Matched — event={event.name!r} ({event.id})")
 
     user = resolve_user(submission.rsn, submission.id)
@@ -414,15 +338,7 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
             return []
 
     # Check if user is a team member in this event
-    # Load Team eagerly via the join to avoid a redundant second query
-    team = None
-    team_member = TeamMember.query.join(Team).filter(
-        Team.event_id == event.id,
-        TeamMember.user_id == user.id
-    ).first()
-
-    if team_member:
-        team = Team.query.filter_by(id=team_member.team_id).first()
+    team = event_teams(event.id).join(TeamMember).filter(TeamMember.user_id == user.id).first()
 
     # Create Action object (new event system)
     action = Action(
@@ -440,23 +356,63 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
     db.session.commit()
     logging.info(f"[BINGO] Action created: id={action.id}, player={user.runescape_name}, trigger={submission.trigger!r}, team={team.name if team else 'none'}")
 
-    # Write to Firestore (backwards compatibility) — fire-and-forget in background thread
-    write_to_firestore(submission, event, action, user, team)
-
-    # If user is not on a team, we've already logged to Firestore, just return
-    if not team_member or not team:
+    if not team:
         logging.info(f"User {submission.rsn} (ID: {submission.id}) is not a participant in the Bingo event.")
         return []
 
     # Process the submission for this team
+    grid_before = platinum_service.tile_grid(event.id, team.id)
     completed_task_tile_indices = process_submission_for_team(event, submission, team, action)
+    platinums = platinum_service.event_platinums([event.id])
+    trees = platinum_service.load_trees(platinums)
+    for tree in trees.values():
+        for challenge in tree:
+            if trigger_matches(challenge.trigger, submission):
+                update_challenge_progress(team, None, challenge, action, submission)
+    grid = platinum_service.tile_grid(event.id, team.id)
+    awarded = platinum_service.award_completed(platinums, team, grid)
+    unlocked = [p for p in platinums
+                if platinum_service.is_unlocked(p, grid) and not platinum_service.is_unlocked(p, grid_before)]
 
+    notifications = (
+        _task_notifications(event, team, completed_task_tile_indices, count_lines(grid) - count_lines(grid_before))
+        + _platinum_notifications(event, team, unlocked, awarded)
+    )
+    if not testing:
+        return notifications
+
+    # A test only posts to its own thread, never to the event's.
+    thread_id = event.test_thread_id
+    event_test.wipe_if_ended(event.id)
+    for notification in notifications:
+        notification.threadId = thread_id
+    return notifications if thread_id else []
+
+
+def _platinum_notifications(event: Event, team: Team, unlocked: list, awarded: list) -> list[NotificationResponse]:
+    db.session.refresh(team)
+
+    def notification(title: str, description: str) -> NotificationResponse:
+        return NotificationResponse(
+            threadId=event.thread_id, title=title, color=0xB8E3F5, description=description,
+            author=NotificationAuthor(name=team.name, icon_url=team.image_url),
+            fields=[NotificationField(name="Total Points", value=str(team.points), inline=True)],
+        )
+
+    # A platinum finished before its line went silver unlocks and completes at once; say it once.
+    return [
+        notification("Platinum Unlocked!", f"The **{team.name}** have unlocked **{p.name}**!")
+        for p in unlocked if p not in awarded
+    ] + [
+        notification("Platinum Complete!", f"The **{team.name}** have completed **{p.name}** for {p.points} points!")
+        for p in awarded
+    ]
+
+
+def _task_notifications(event: Event, team: Team, completed_task_tile_indices: list[int], bingo_count: int) -> list[NotificationResponse]:
     # If no tasks were completed, return early
     if not completed_task_tile_indices:
         return []
-
-    # Check for bingos using batch query (1 query instead of ~40)
-    bingo_count = check_bingos_for_completed_tiles(completed_task_tile_indices, team, event)
 
     # Award bonus points for bingos using atomic SQL UPDATE
     if bingo_count > 0:
@@ -517,33 +473,12 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
         )
         return [response]
 
-    elif bingo_count == 2:
+    else:
         response = NotificationResponse(
             threadId=event.thread_id,
             title="Multiple Bingos!",
             color=0xFF4500,  # OrangeRed color
-            description=f"The **{team.name}** have completed a double bingo!",
-            author=NotificationAuthor(
-                name=team.name,
-                icon_url=team.image_url
-            ),
-            fields=[
-                NotificationField(
-                    name="Total Points",
-                    value=str(team.points),
-                    inline=True
-                )
-            ]
-        )
-        return [response]
-
-    else:
-        # This should technically not be possible
-        response = NotificationResponse(
-            threadId=event.thread_id,
-            title="Bingo Anomaly Detected!",
-            color=0xFF0000,  # Red color
-            description=f"The **{team.name}** have triggered an unexpected bingo count of {bingo_count}. Please contact an admin.",
+            description=f"The **{team.name}** have scored {bingo_count} bingos at once!",
             author=NotificationAuthor(
                 name=team.name,
                 icon_url=team.image_url
