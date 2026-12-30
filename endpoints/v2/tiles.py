@@ -38,7 +38,7 @@ def get_tile(id):
     tile_data = tile.serialize()
 
     # Get all tasks for this tile
-    tasks = Task.query.filter_by(tile_id=id).all()
+    tasks = Task.query.filter_by(tile_id=id).order_by(Task.created_at).all()
     tasks_data = []
 
     for task in tasks:
