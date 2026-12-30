@@ -8,6 +8,7 @@ from sqlalchemy.orm import joinedload
 
 from app import db
 from models.new_events import BingoPlatinum, BingoPlatinumAward, Challenge, ChallengeStatus, Team, Tile, TileStatus
+from services.event_test import event_teams
 from services.triggers import get_or_create_trigger
 
 SILVER = 2
@@ -159,7 +160,7 @@ def overview(event_id) -> list[dict]:
     """Every platinum with its challenge tree and each team's standing, in one read."""
     platinums = event_platinums([event_id])
     trees = load_trees(platinums)
-    teams = Team.query.filter_by(event_id=event_id).all()
+    teams = event_teams(event_id).all()
     grids = {t.id: tile_grid(event_id, t.id) for t in teams}
     challenge_ids = [c.id for tree in trees.values() for c in tree]
     statuses = {

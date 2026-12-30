@@ -3,7 +3,8 @@ from app import db
 from event_handlers.event_handler import EventSubmission, NotificationField, NotificationResponse, NotificationAuthor
 from helper.user_lookup import resolve_user
 from models.models import Users
-from services import platinum_service
+from services import event_test, platinum_service
+from services.event_test import event_teams, running_bingo
 from models.new_events import (
     Event, Team, TeamMember, Action, Trigger, Tile, Task, Challenge,
     TileStatus, TaskStatus, ChallengeStatus, ChallengeProof
@@ -312,17 +313,13 @@ def count_lines(grid: list[list[int]]) -> int:
 
 def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
     """Main handler for bingo event submissions"""
-    now = datetime.now(timezone.utc)
-    event = Event.query.filter(
-        Event.start_date <= now,
-        Event.end_date >= now,
-        Event.type == 'bingo',
-    ).first()
+    event = running_bingo()
 
     if not event:
         logging.info("[BINGO] No active event, skipping")
         return []
 
+    testing = event.test_started_at is not None
     logging.info(f"[BINGO] Matched — event={event.name!r} ({event.id})")
 
     user = resolve_user(submission.rsn, submission.id)
@@ -341,15 +338,7 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
             return []
 
     # Check if user is a team member in this event
-    # Load Team eagerly via the join to avoid a redundant second query
-    team = None
-    team_member = TeamMember.query.join(Team).filter(
-        Team.event_id == event.id,
-        TeamMember.user_id == user.id
-    ).first()
-
-    if team_member:
-        team = Team.query.filter_by(id=team_member.team_id).first()
+    team = event_teams(event.id).join(TeamMember).filter(TeamMember.user_id == user.id).first()
 
     # Create Action object (new event system)
     action = Action(
@@ -367,7 +356,7 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
     db.session.commit()
     logging.info(f"[BINGO] Action created: id={action.id}, player={user.runescape_name}, trigger={submission.trigger!r}, team={team.name if team else 'none'}")
 
-    if not team_member or not team:
+    if not team:
         logging.info(f"User {submission.rsn} (ID: {submission.id}) is not a participant in the Bingo event.")
         return []
 
@@ -385,8 +374,19 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
     unlocked = [p for p in platinums
                 if platinum_service.is_unlocked(p, grid) and not platinum_service.is_unlocked(p, grid_before)]
 
-    return (_task_notifications(event, team, completed_task_tile_indices, count_lines(grid) - count_lines(grid_before))
-            + _platinum_notifications(event, team, unlocked, awarded))
+    notifications = (
+        _task_notifications(event, team, completed_task_tile_indices, count_lines(grid) - count_lines(grid_before))
+        + _platinum_notifications(event, team, unlocked, awarded)
+    )
+    if not testing:
+        return notifications
+
+    # A test only posts to its own thread, never to the event's.
+    thread_id = event.test_thread_id
+    event_test.wipe_if_ended(event.id)
+    for notification in notifications:
+        notification.threadId = thread_id
+    return notifications if thread_id else []
 
 
 def _platinum_notifications(event: Event, team: Team, unlocked: list, awarded: list) -> list[NotificationResponse]:
