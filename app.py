@@ -2,7 +2,6 @@ import hmac
 import os
 
 import logging
-import json
 from logging.config import dictConfig
 
 from flask_sqlalchemy import SQLAlchemy
@@ -11,9 +10,6 @@ from flask import Flask, render_template, request, jsonify
 from flask_compress import Compress
 from dotenv import load_dotenv
 from flask_swagger_ui import get_swaggerui_blueprint
-import firebase_admin
-from firebase_admin import credentials
-from firebase_admin import firestore
 from scripts.combine_swagger import combine_swagger_files
 
 load_dotenv()
@@ -81,7 +77,6 @@ dictConfig({
 DATABASE_USERNAME = os.getenv("DATABASE_USERNAME")
 DATABASE_PASSWORD = os.getenv("DATABASE_PASSWORD")
 DATABASE_URL = os.getenv("DATABASE_URL")
-FIREBASE_CREDENTIALS = os.getenv("FIREBASE_CREDENTIALS")
 
 app = Flask(__name__)
 app.config['SQLALCHEMY_DATABASE_URI']=f"postgresql://{DATABASE_USERNAME}:{DATABASE_PASSWORD}@{DATABASE_URL}"
@@ -100,19 +95,6 @@ Compress(app)
 
 app_context = app.app_context()
 db = SQLAlchemy(app)
-
-# Initialize Firebase only if credentials are available
-if FIREBASE_CREDENTIALS:
-    cred = credentials.Certificate(json.loads(FIREBASE_CREDENTIALS))
-    # Initialize Firebase only if not already initialized (important for pytest)
-    try:
-        firebase_admin.get_app()
-    except ValueError:
-        firebase_admin.initialize_app(cred)
-    firestore_db = firestore.client()
-else:
-    # No Firebase credentials available (e.g., in CI/CD or local testing)
-    firestore_db = None
 
 migrate = Migrate(app, db)
 
@@ -165,7 +147,7 @@ from endpoints import users, announcements, splits, applications, diary, ranks, 
 from endpoints import trial_board, trial_board_site, clan_departures, verification
 from endpoints import clan_roster as clan_roster_endpoints
 from endpoints.events import item_whitelist, submit, sp3_moderation, sp3_game, events, items, bingo
-from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, raids, calendar_entries, platinums
+from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, raids, calendar_entries, platinums, bingo_drops
 
 # Initialize event handlers
 from event_handlers import event_handler_init

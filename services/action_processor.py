@@ -1,4 +1,4 @@
-from app import db, firestore_db
+from app import db
 from models.new_events import (
     Event, Team, TeamMember, Action, Trigger, Challenge, Task, Tile,
     ChallengeStatus, TaskStatus, TileStatus, ChallengeProof
@@ -509,31 +509,3 @@ class ActionProcessor:
             'event_id': event.id,
             'bingos_awarded': new_bingos
         }
-
-    @staticmethod
-    def write_action_to_firestore(action: Action, event_id: str, team_id: str):
-        """
-        Write action to Firestore for external tracking.
-        TODO: Evaluate if still needed.
-
-        Args:
-            action: The action to log
-            event_id: The event ID
-            team_id: The team ID
-        """
-        try:
-            if firestore_db:
-                firestore_db.collection("drops").add({
-                    "action_id": str(action.id),
-                    "event_id": str(event_id),
-                    "team_id": str(team_id),
-                    "player_id": str(action.player_id),
-                    "name": action.name,
-                    "source": action.source,
-                    "quantity": action.quantity,
-                    "date": action.date.isoformat() if action.date else None,
-                    "created_at": action.created_at.isoformat() if action.created_at else None
-                })
-                logging.info(f"Wrote action {action.id} to Firestore")
-        except Exception as e:
-            logging.exception(f"Failed to write action {action.id} to Firestore: {e}")

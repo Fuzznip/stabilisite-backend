@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 from app import db
-from app import firestore_db
 from event_handlers.event_handler import EventSubmission, NotificationField, NotificationResponse, NotificationAuthor
 from helper.user_lookup import resolve_user
 from models.models import Users
@@ -11,43 +10,7 @@ from models.new_events import (
 )
 
 import logging
-import threading
 from sqlalchemy import text
-
-
-def write_to_firestore(submission: EventSubmission, event: Event, action: Action, user: Users, team: Team | None = None):
-    """Write submission to Firestore for backwards compatibility (fire-and-forget)"""
-    # Build the drop dict on the calling thread while SQLAlchemy objects are still valid
-    drop = {
-        "id": str(action.id),
-        "event_id": str(event.id),
-        "rsn": submission.rsn,
-        "discord_id": submission.id,
-        "trigger": submission.trigger,
-        "source": submission.source,
-        "quantity": submission.quantity,
-        "type": submission.type,
-        "value": submission.totalValue,
-        "timestamp": action.date.isoformat() if action.date else None,
-        "img_path": submission.img_path,
-        "player_id": str(user.id),
-        "player_rsn": user.runescape_name,
-    }
-    if team:
-        drop["team_id"] = str(team.id)
-        drop["team_name"] = team.name
-
-    collection_name = f"drops_{event.id}"
-
-    def _write():
-        try:
-            if firestore_db:
-                firestore_db.collection(collection_name).add(drop)
-                logging.info(f"Wrote drop to Firestore for action: {drop['id']}")
-        except Exception as e:
-            logging.exception(f"Failed to write drop to Firestore for action: {drop['id']} : {e}")
-
-    threading.Thread(target=_write, daemon=True).start()
 
 
 def trigger_matches(trigger: Trigger | None, submission: EventSubmission) -> bool:
@@ -404,10 +367,6 @@ def bingo_handler(submission: EventSubmission) -> list[NotificationResponse]:
     db.session.commit()
     logging.info(f"[BINGO] Action created: id={action.id}, player={user.runescape_name}, trigger={submission.trigger!r}, team={team.name if team else 'none'}")
 
-    # Write to Firestore (backwards compatibility) — fire-and-forget in background thread
-    write_to_firestore(submission, event, action, user, team)
-
-    # If user is not on a team, we've already logged to Firestore, just return
     if not team_member or not team:
         logging.info(f"User {submission.rsn} (ID: {submission.id}) is not a participant in the Bingo event.")
         return []
