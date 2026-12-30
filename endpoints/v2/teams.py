@@ -142,6 +142,7 @@ def add_team_member(team_id):
     # Check if user is already on another team in the same event
     existing_in_event = TeamMember.query.join(Team, TeamMember.team_id == Team.id).filter(
         Team.event_id == team.event_id,
+        Team.is_test == team.is_test,
         TeamMember.user_id == user.id
     ).first()
     if existing_in_event:

@@ -147,7 +147,7 @@ from endpoints import users, announcements, splits, applications, diary, ranks, 
 from endpoints import trial_board, trial_board_site, clan_departures, verification
 from endpoints import clan_roster as clan_roster_endpoints
 from endpoints.events import item_whitelist, submit, sp3_moderation, sp3_game, events, items, bingo
-from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, raids, calendar_entries, platinums, bingo_drops
+from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, raids, calendar_entries, platinums, bingo_drops, event_test
 
 # Initialize event handlers
 from event_handlers import event_handler_init

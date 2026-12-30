@@ -19,6 +19,8 @@ class Event(db.Model, Serializer):
     end_date = db.Column(db.DateTime(timezone=True), nullable=False)
     release_date = db.Column(db.DateTime(timezone=True), nullable=True)  # When the event becomes publicly visible
     thread_id = db.Column(db.String(255))  # Discord thread ID for notifications
+    test_started_at = db.Column(db.DateTime(timezone=True))  # Set while the event is being tested, see services/event_test.py
+    test_thread_id = db.Column(db.String(255))  # Where a test posts instead of thread_id
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
@@ -50,6 +52,7 @@ class Team(db.Model, Serializer):
     image_url = db.Column(db.String(512))
     color = db.Column(db.String(7), nullable=True)
     points = db.Column(db.Integer, nullable=False, default=0)
+    is_test = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())  # Removed when the event's test ends
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 

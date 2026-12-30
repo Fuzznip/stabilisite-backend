@@ -2,7 +2,9 @@ from app import app
 from helper.helpers import ModelEncoder
 from models.models import Events, EventTriggers, EventTriggerMappings
 from models.new_events import Event as NewEvent
+from services.event_test import finish_due_tests
 from services.triggers import triggers_for_events
+from sqlalchemy import or_
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -19,7 +21,8 @@ def get_item_whitelist():
     now = datetime.now(timezone.utc)
     next_24_hours = now + timedelta(hours=24)
     running_events = Events.query.filter(Events.start_time <= next_24_hours).filter(now < Events.end_time).all()
-    new_events = NewEvent.query.filter(NewEvent.start_date <= next_24_hours).filter(now < NewEvent.end_date).all()
+    finish_due_tests()
+    new_events = NewEvent.query.filter(or_(NewEvent.start_date <= next_24_hours, NewEvent.test_started_at.isnot(None))).filter(now < NewEvent.end_date).all()
 
     if not running_events and not new_events:
         return "No events found", 404

@@ -1,7 +1,6 @@
 """Feeds XP from a Wise Old Man competition into the running bingo."""
 import logging
 import os
-from datetime import datetime, timezone
 
 from sqlalchemy import func
 
@@ -9,7 +8,8 @@ from app import db
 from event_handlers.bingo.bingo import bingo_handler
 from event_handlers.event_handler import EventSubmission
 from helper import wise_old_man
-from models.new_events import Action, Event
+from models.new_events import Action
+from services.event_test import running_bingo
 
 METRICS = ("mining", "woodcutting", "overall")
 SOURCE = "wom_competition"
@@ -21,8 +21,7 @@ def poll_competition() -> int:
     if not competition_id:
         logging.info("[WOM] WOM_COMPETITION_ID is not set, skipping")
         return 0
-    now = datetime.now(timezone.utc)
-    if not Event.query.filter(Event.type == "bingo", Event.start_date <= now, Event.end_date >= now).first():
+    if not running_bingo():
         logging.info("[WOM] No running bingo, skipping")
         return 0
 
