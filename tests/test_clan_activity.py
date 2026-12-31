@@ -186,3 +186,86 @@ def test_daily_collection_links_alts_and_serves_only_active_staff(client, monkey
         clan_activity.collect_daily_report(start + timedelta(hours=6))
     monkeypatch.delenv("CLAN_ACTIVITY_API_KEY")
     assert client.get(url, headers=headers).status_code == 403
+
+
+def test_monthly_gains_dedupe_people_and_count_all_comparable_accounts():
+    from services.clan_efficiency import summarize_month
+
+    start, end = midnight(date(2026, 11, 1)), midnight(date(2026, 12, 1))
+
+    def row(player, xp=5):
+        return {
+            "player": {"id": player}, "startDate": start.isoformat(),
+            "endDate": (end - timedelta(days=1)).isoformat(),
+            "data": [
+                {"metric": "ehp", "start": 1, "end": 2.25, "gained": 1.25},
+                {"metric": "ehb", "start": 5, "end": 4, "gained": -1},
+                {"metric": "attack", "start": 10, "end": 10 + xp, "gained": xp},
+                {"metric": "yama", "start": -1, "end": 10, "gained": 10},
+            ],
+        }
+
+    links = {str(i): {"member_id": str(i // 2)} for i in range(5)}
+    joined = {i: start for i in range(6)}
+    joined[3] = start + timedelta(hours=1)
+    outside = {**row(4), "endDate": end.isoformat()}
+    data = summarize_month([row(0), row(1), row(2, 0), row(3), outside, row(5)], joined, links, start, end)
+    assert data["comparable_accounts"] == 4
+    assert data["active_members"] == 1
+    assert data["ehp"] == 5 and data["ehb"] == 0
+    assert summarize_month([row(5)], joined, links, start, end)["active_members"] is None
+    assert summarize_month([], joined, links, start, end)["ehp"] is None
+    with pytest.raises(WomError):
+        summarize_month([row(0), row(0)], joined, links, start, end)
+
+
+def test_monthly_backfill_resumes_closes_partial_and_serves_staff(client, monkeypatch):
+    from services import clan_efficiency as efficiency
+
+    first = "2026-08-20T00:00:00Z"
+    calls = []
+
+    def fetch(path="", params=None):
+        if not path:
+            return {"createdAt": first, "memberships": [{"playerId": 1, "clientSyncJoinedAt": first}]}
+        start = datetime.fromisoformat(params["startDate"])
+        calls.append(start.month)
+        if len(calls) == 2:
+            raise WomError("interrupted")
+        return [{
+            "player": {"id": 1}, "startDate": start.isoformat(),
+            "endDate": (start + timedelta(days=1)).isoformat(),
+            "data": [{"metric": key, "start": 0, "end": start.month, "gained": start.month}
+                     for key in ("ehp", "ehb", "attack")],
+        }]
+
+    monkeypatch.setattr(efficiency, "fetch_activity_group", fetch)
+    monkeypatch.setattr(efficiency.time, "sleep", lambda _: None)
+    links = {"1": {"member_id": "owner"}}
+    with pytest.raises(WomError):
+        efficiency.collect_months(links, date(2026, 12, 20))
+    efficiency.collect_months(links, date(2026, 12, 20))
+    efficiency.collect_months(links, date(2026, 12, 20))
+    assert calls == [12, 11, 11, 10, 9, 8]
+    db.session.add_all([
+        Users(discord_id="staff", runescape_name="Staff", is_admin=True),
+        ClanActivityReport(report_date=date(2026, 12, 20), collected_at=midnight(date(2026, 12, 20)),
+                           roster_count=1, fresh_snapshots=1, windows={},
+                           member_roster={"members": {}, "links": {}, "unlinked_accounts": 0}),
+    ])
+    db.session.commit()
+    headers = {"X-API-Key": "test-api", "X-Clan-Activity-Key": "test-activity", "X-Staff-Discord-Id": "staff"}
+    result = client.get("/clan/activity", headers=headers).json["monthly"]
+    assert [r["average"] for r in result] == [None, None, None, 20, None]
+    assert result[-1]["end_exclusive"] == "2026-12-20"
+    assert result[-1]["partial"] and result[0]["partial"]
+    db.session.rollback()
+    with monkeypatch.context() as patch:
+        patch.setattr(efficiency, "fetch_activity_group", lambda path="", params=None: [] if path else fetch())
+        with pytest.raises(WomError, match="No comparable gains"):
+            efficiency.collect_months(links, date(2027, 1, 1))
+    assert efficiency.monthly_history()[-1]["partial"]
+    db.session.rollback()
+    efficiency.collect_months(links, date(2027, 1, 1))
+    assert calls[-1] == 12
+    assert efficiency.monthly_history()[-1]["average"] == 22

@@ -53,21 +53,26 @@ def fetch_group_members() -> Optional[List[WomMember]]:
 
 def fetch_group_bulk_hiscores():
     """Read the group's current snapshots without asking WOM to update players."""
+    return fetch_activity_group("/bulk-hiscores")
+
+
+def fetch_activity_group(path="", params=None):
+    """Read group metadata or bulk activity with bounded rate-limit retry."""
     group_id = os.getenv("WOM_GROUP_ID")
     if not group_id or not group_id.isdecimal():
         raise WomError("WOM_GROUP_ID must be set to the clan's numeric WOM group ID")
-    url = f"{WOM_API}/groups/{group_id}/bulk-hiscores"
-    headers = _headers("stability-clan-activity")
+    url = f"{WOM_API}/groups/{group_id}{path}"
+    headers = {**_headers("stability-clan-activity"), "Accept-Encoding": "identity"}
     try:
-        response = requests.get(url, headers=headers, timeout=45)
+        response = requests.get(url, params=params, headers=headers, timeout=45)
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "15")
             time.sleep(min(60, max(1, int(delay))) if delay.isdecimal() else 15)
-            response = requests.get(url, headers=headers, timeout=45)
+            response = requests.get(url, params=params, headers=headers, timeout=45)
         response.raise_for_status()
         return response.json()
     except (requests.exceptions.RequestException, ValueError) as error:
-        raise WomError(f"Wise Old Man bulk hiscores could not be read ({type(error).__name__})") from error
+        raise WomError(f"Wise Old Man group activity could not be read ({type(error).__name__})") from error
 
 
 class WomGain(TypedDict):

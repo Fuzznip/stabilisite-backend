@@ -193,3 +193,4 @@ def collect_daily_report(collected_at=None):
             },
         ))
     logger.info("Collected clan activity for %s; %d/%d fresh snapshots", collected_at.date(), fresh_snapshots, len(rows))
+    return roster["links"]

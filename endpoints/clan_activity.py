@@ -10,6 +10,7 @@ from sqlalchemy import func
 from app import app, db
 from models.clan_activity import ClanActivityReport
 from models.models import Users
+from services.clan_efficiency import monthly_history
 from services.clan_engagement import COMPARISONS, build_comparison
 
 
@@ -43,7 +44,7 @@ def clan_activity():
     ).scalar()
     comparison = build_comparison(mode, today, first_day, latest.report_date if latest else None)
     if latest is None:
-        return private_response({"latest": None, "history": [], "comparison": comparison})
+        return private_response({"latest": None, "history": [], "monthly": [], "comparison": comparison})
 
     cutoff = today - timedelta(days=29)
     history = db.session.query(
@@ -65,6 +66,7 @@ def clan_activity():
             "fresh_snapshots": latest.fresh_snapshots,
             "windows": latest.windows,
         },
+        "monthly": monthly_history(),
         "history": [
             {"date": day.isoformat(), "active_7": active_7, "active_30": active_30}
             for day, active_7, active_30 in history

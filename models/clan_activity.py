@@ -35,3 +35,18 @@ class ClanActivityInterval(db.Model):
     previous_at = db.Column(db.DateTime(timezone=True), nullable=False)
     member_id = db.Column(db.String(36), nullable=False, index=True)
     gains = db.Column(JSONB, nullable=False)
+
+
+class ClanActivityMonth(db.Model):
+    """One aggregate per UTC calendar month, without individual player data."""
+
+    __tablename__ = "clan_activity_months"
+
+    month = db.Column(db.Date, primary_key=True)
+    start_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    end_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    active_members = db.Column(db.Integer)
+    comparable_accounts = db.Column(db.Integer, nullable=False)
+    eligible_accounts = db.Column(db.Integer, nullable=False)
+    ehp = db.Column(db.Numeric(14, 2))
+    ehb = db.Column(db.Numeric(14, 2))
