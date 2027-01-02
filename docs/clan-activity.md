@@ -9,10 +9,10 @@ Staff can open **Clan roster → Clan activity** at `/clan/activity`. The site u
 3. Confirm the existing roster sync has populated `clan_accounts`. The daily job runs at 10:15 UTC. To collect the baseline before the next run, execute `python -m cron.clan_activity` once against the same environment after migrations finish.
 4. Deploy the website change. Open the dashboard with a staff account and check the collection time and fresh snapshot count. Repeat with a non-admin account and verify the page denies access. Check Railway's job log after the next scheduled run.
 
-## Upgrade an existing installation to migration 042
+## Upgrade an existing installation through migration 043
 
-1. Merge the backend into staging. Wait for the API and the existing private clan activity worker to deploy that commit. Confirm the API pre-deploy migration reached `ac8e294c5a42` or later. There are no new secrets, schedules or services.
-2. After roster sync, use **Run Now** on the clan activity worker (`/railway.activity-cron.json`) once. Its command is `python -m cron.clan_activity`. Allow several minutes. Check for successful rolling, rankings, monthly and YTD log entries and exit 0. An interrupted monthly pass resumes at missing months on rerun. Avoid launching overlapping runs.
+1. Merge the backend into staging. Wait for the API and the existing private clan activity worker to deploy that commit. Confirm the API pre-deploy migration reached `ad7b71a61b43` or later. There are no new secrets, schedules or services.
+2. After roster sync, use **Run Now** on the clan activity worker (`/railway.activity-cron.json`) once. Its command is `python -m cron.clan_activity`. Allow time for up to 58 extra paced WOM reads on the first run. Check for successful rolling, rankings, monthly, YTD and daily trend log entries and exit 0. Reruns resume missing months and missing daily trend windows. Avoid launching overlapping runs.
 3. Merge the website into staging. Check the four engagement tiles, monthly, quarterly, same-quarter, full-year and YTD comparisons, both rolling windows and ordinary member denial. Release the backend to main first, repeat the worker check and run against production, then release the website and repeat the page checks.
 
 ## Historical estimates
@@ -21,6 +21,7 @@ Staff can open **Clan roster → Clan activity** at `/clan/activity`. The site u
 - If either comparison period lacks recorded coverage, the API uses whole sets of monthly observations for both sides. Missing months block comparisons. Within-month changes exclude progress across month boundaries. Members are deduplicated by Stability ID across alts and months. Coverage uses linked owners eligible for that month given the roster at collection and latest WOM join. Departed members can be absent. Older frozen chart labels can differ when account links have changed.
 - Reconstructed retention measures the share of eligible previously active members with new gains. Eligibility requires a link at period end and observations near both ends of their eligible span. Weekly detail, exact gain dates and first-30-day activation require daily data. Recorded comparisons take priority once both periods qualify.
 - During startup, the 7- and 30-day windows each use one extra bulk read through yesterday UTC until that window has elapsed since tracking began. A usable result replaces only that window on the matching report. No synthetic daily reports are inserted. Unavailable observations stay blank.
+- Migration 043 adds a separate aggregate cache for the daily chart. Before the first report, each point counts distinct eligible linked members in the 7 or 30 days ending at midnight on its UTC report date. The worker fills only the visible 30-day range, including missing baseline values. It never overwrites a measured zero or hides later missed refreshes. The API flags reconstructed values with `estimated_7` and `estimated_30`. A measured zero requires comparable snapshots.
 - The endpoint reads only PostgreSQL. It returns `comparison.source` (wom or daily), `comparison.movement_available`, and an optional `reconstructed_through` on each rolling window. Existing active-admin checks and private cache policy apply to everything.
 
 ## Reading the report

@@ -522,3 +522,52 @@ def test_complete_recorded_periods_take_precedence_over_wom(client):
     result = build_comparison("month", day, date(2026, 11, 1), date(2026, 12, 31))
     assert result["source"] == "daily" and result["current"]["active_members"] == 1
     assert result["members"][0]["weeks"] == 1 and result["movement_available"]
+
+
+def test_trend_backfill_resumes_preserves_zeroes_and_never_fills_later_gaps(client, monkeypatch):
+    from services import clan_backfill
+    from services.clan_activity import DailyCollection
+    from models.clan_activity import ClanActivityTrendEstimate
+
+    day = datetime.now(timezone.utc).date()
+    baseline = day - timedelta(days=2)
+    created = midnight(day - timedelta(days=70))
+    group = (created, {i: created for i in range(1, 5)})
+    roster = {"members": {"a": {"rsn": "A", "joined_on": None}},
+              "links": {str(i): {"member_id": "a"} for i in (1, 2)}, "unlinked_accounts": 2}
+    # PostgreSQL may return the same instant in a timezone west of UTC.
+    collected = midnight(day).astimezone(timezone(timedelta(hours=-5)))
+    collection = DailyCollection(collected, roster, {"attack": "skills"})
+    for stamp in (baseline, day):
+        db.session.add(ClanActivityReport(
+            report_date=stamp, collected_at=midnight(stamp), roster_count=4, fresh_snapshots=4,
+            windows={"7": {"active_members": 0}, "30": {"active_members": None}}, member_roster=roster,
+        ))
+    db.session.add(Users(discord_id="staff", runescape_name="Staff", is_admin=True))
+    db.session.commit()
+    calls = []
+
+    def fetch(lo, hi):
+        calls.append((hi.date(), (hi - lo).days))
+        if len(calls) == 3:
+            raise WomError("interrupted")
+        if hi.date() == day - timedelta(days=4):
+            return [ranking_row(3, lo, 1, 1, 10)]
+        return [ranking_row(i, lo, 1, 2, 0 if i < 3 and (hi - lo).days == 7 else 5) for i in group[1]]
+
+    monkeypatch.setattr(clan_backfill, "bulk_gains", fetch)
+    with pytest.raises(WomError, match="interrupted"):
+        clan_backfill.bootstrap_trend(collection, group)
+    clan_backfill.bootstrap_trend(collection, group)
+    clan_backfill.bootstrap_trend(collection, group)
+    assert len(calls) == 56 and len(set(calls)) == 55
+    assert ClanActivityTrendEstimate.query.count() == 55 and ClanActivityReport.query.count() == 2
+    assert (baseline, 7) not in calls
+    headers = {"X-API-Key": "test-api", "X-Clan-Activity-Key": "test-activity", "X-Staff-Discord-Id": "staff"}
+    history = client.get("/clan/activity", headers=headers).json["history"]
+    assert len(history) == 28
+    assert history[-2]["date"] == baseline.isoformat()
+    assert history[-2]["active_7"] == 0 and not history[-2]["estimated_7"]
+    assert history[-2]["active_30"] == 1 and history[-2]["estimated_30"]
+    assert history[0]["active_7"] == 0 and history[0]["active_30"] == 1
+    assert history[0]["estimated_7"] and history[0]["date"] == (day - timedelta(days=29)).isoformat()

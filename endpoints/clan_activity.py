@@ -8,7 +8,7 @@ from flask import jsonify, request
 from sqlalchemy import func
 
 from app import app, db
-from models.clan_activity import ClanActivityReport
+from models.clan_activity import ClanActivityReport, ClanActivityTrendEstimate
 from models.models import Users
 from services.clan_efficiency import monthly_history
 from services.clan_engagement import COMPARISONS, build_comparison
@@ -54,14 +54,32 @@ def clan_activity():
         ClanActivityReport.rankings.is_not(None),
     ).order_by(ClanActivityReport.report_date.desc()).limit(1).scalar()
     cutoff = today - timedelta(days=29)
-    history = db.session.query(
+    recorded = db.session.query(
         ClanActivityReport.report_date,
         ClanActivityReport.windows["7"]["active_members"].as_integer(),
         ClanActivityReport.windows["30"]["active_members"].as_integer(),
+        ClanActivityReport.windows["7"]["reconstructed_through"].as_string(),
+        ClanActivityReport.windows["30"]["reconstructed_through"].as_string(),
     ).filter(
         ClanActivityReport.member_roster.is_not(None),
         ClanActivityReport.report_date.between(cutoff, today),
     ).order_by(ClanActivityReport.report_date).all()
+
+    history = {
+        day: {"date": day.isoformat(), "active_7": week, "active_30": month,
+              "estimated_7": bool(week_end), "estimated_30": bool(month_end)}
+        for day, week, month, week_end, month_end in recorded
+    }
+    for estimate in ClanActivityTrendEstimate.query.filter(
+        ClanActivityTrendEstimate.report_date.between(cutoff, today),
+        ClanActivityTrendEstimate.active_members.is_not(None),
+    ):
+        day = estimate.report_date
+        point = history.setdefault(day, {"date": day.isoformat(), "active_7": None, "active_30": None})
+        key = f"active_{estimate.days}"
+        if point[key] is None:
+            point[key] = estimate.active_members
+            point[f"estimated_{estimate.days}"] = True
 
     return private_response({
         "latest": {
@@ -75,9 +93,6 @@ def clan_activity():
         },
         "monthly": monthly_history(),
         "rankings": rankings,
-        "history": [
-            {"date": day.isoformat(), "active_7": active_7, "active_30": active_30}
-            for day, active_7, active_30 in history
-        ],
+        "history": [history[day] for day in sorted(history)],
         "comparison": comparison,
     })

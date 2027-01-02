@@ -63,3 +63,13 @@ class ClanActivityMonthEvidence(db.Model):
     start_at = db.Column(db.DateTime(timezone=True), nullable=False)
     end_at = db.Column(db.DateTime(timezone=True), nullable=False)
     data = db.Column(JSONB, nullable=False)
+
+
+class ClanActivityTrendEstimate(db.Model):
+    """Historical rolling counts only. Never treated as a recorded roster or daily report."""
+
+    __tablename__ = "clan_activity_trend_estimates"
+
+    report_date = db.Column(db.Date, primary_key=True)
+    days = db.Column(db.SmallInteger, primary_key=True)
+    active_members = db.Column(db.Integer)

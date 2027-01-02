@@ -3,7 +3,7 @@
 import logging
 
 from app import app
-from services.clan_backfill import aligned_months, bootstrap_windows
+from services.clan_backfill import aligned_months, bootstrap_trend, bootstrap_windows
 from services.clan_activity import collect_daily_report
 from services.clan_efficiency import activity_group, collect_months
 from services.clan_rankings import collect_rankings
@@ -22,6 +22,7 @@ def refresh():
         ("monthly", lambda: collect_months(collection.roster["links"], collection.collected_at.date(),
                                            group, collection)),
         ("YTD", lambda: aligned_months(collection, group)),
+        ("daily trend", lambda: bootstrap_trend(collection, group)),
     ):
         try:
             task()
