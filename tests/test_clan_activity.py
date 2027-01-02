@@ -269,3 +269,132 @@ def test_monthly_backfill_resumes_closes_partial_and_serves_staff(client, monkey
     efficiency.collect_months(links, date(2027, 1, 1))
     assert calls[-1] == 12
     assert efficiency.monthly_history()[-1]["average"] == 22
+
+
+def ranking_row(player, start, ehp, ehb, xp):
+    return {
+        "player": {"id": player},
+        "startDate": start.isoformat(),
+        "endDate": (start + timedelta(hours=1)).isoformat(),
+        "data": [
+            {"metric": metric, "start": 10, "end": 10 + delta, "gained": delta}
+            for metric, delta in [("ehp", ehp), ("ehb", ehb), ("attack", xp)]
+        ],
+    }
+
+
+def test_rankings_filter_and_combine_before_ranking():
+    from services.clan_rankings import member_scores
+
+    start = midnight(date(2026, 11, 1))
+    end = start + timedelta(days=30)
+    rows = [
+        ranking_row(1, start, 5, 0, 70), ranking_row(2, start, 3, 2, 40),
+        ranking_row(3, start, 7, 3, 10), ranking_row(4, start, 3, -1, 1),
+        ranking_row(5, start, 60, 80, 0),  # efficiency alone
+        ranking_row(6, start, 40, 20, 99),  # unlinked
+        ranking_row(7, start, 90, 90, 99),  # pre-join
+        ranking_row(8, end, 90, 90, 99),  # outside cutoff
+        ranking_row(9, start, 10, 10, 50),  # no EHB measurement
+    ]
+    rows[-1]["data"][1]["start"] = -1
+    joined = {i: start for i in range(1, 10)}
+    joined[7] = end
+    links = {str(i): {"member_id": str(i)} for i in joined if i != 6}
+    links["2"] = links["1"]
+    scores, gains, unlinked = member_scores(rows, joined, links, start, end)
+    assert unlinked == 1 and set(scores) == {"1", "3", "4"}
+    assert gains["1"]["attack"] == 110
+    assert scores["1"]["rank"] == {"total": 1, "ehp": 1, "ehb": 2}
+    assert scores["3"]["rank"] == {"total": 1, "ehp": 2, "ehb": 1}
+    assert scores["4"]["rank"]["total"] == 3 and scores["4"]["ehb"] == 0
+
+
+def test_rankings_match_windows_and_survive_interrupted_refresh(client, monkeypatch):
+    from services import clan_rankings
+
+    day = midnight(date(2027, 1, 2))
+    start = day - timedelta(days=300)
+    group = (start, {i: start for i in range(1, 13)})
+    db.session.add_all([
+        Users(discord_id="staff", runescape_name="Staff", is_admin=True),
+        Users(discord_id="nonstaff", runescape_name="Member", is_admin=False),
+    ])
+    for i in group[1]:
+        db.session.add(Users(discord_id=str(i), runescape_name=f"Player{i}", is_active=True))
+        db.session.flush()
+        owner = Users.query.filter_by(discord_id=str(i)).one()
+        db.session.add(ClanAccount(wom_player_id=i, user_id=owner.id, rsn=owner.runescape_name, role="iron"))
+    db.session.commit()
+    snapshots = [wom_snapshot(i, day, 100) for i in group[1]]
+    monkeypatch.setattr(clan_activity, "fetch_group_bulk_hiscores", lambda: snapshots)
+    collection = clan_activity.collect_daily_report(day)
+    assert collection.categories["runecrafting"] == "skills"
+    calls = set()
+
+    def fetch(lo, hi):
+        days, offset = (hi - lo).days, (day - hi).days
+        calls.add((days, offset))
+        result = []
+        for i in group[1]:
+            if offset == 90 and i == 12:
+                continue
+            row = ranking_row(i, lo, i if not offset else 13 - i, 0, days)
+            row["data"][-1]["metric"] = "runecrafting"
+            result.append(row)
+        return result
+
+    monkeypatch.setattr(clan_rankings, "bulk_gains", fetch)
+    clan_rankings.collect_rankings(collection, group)
+    assert calls == {(d, offset) for d in (30, 60, 90) for offset in (0, 30, 60, 90)}
+    headers = {"X-API-Key": "test-api", "X-Clan-Activity-Key": "test-activity", "X-Staff-Discord-Id": "staff"}
+    url = "/clan/activity"
+    response = client.get(url, headers=headers)
+    rankings = response.json["rankings"]
+    assert rankings["through"] == "2027-01-01"
+    for days in (30, 60, 90):
+        window = rankings["windows"][str(days)]
+        assert window["top_ten_share"] == {"total": 96.2, "ehp": 96.2, "ehb": None}
+        first = window["rows"][0]
+        assert first["name"] == "Player12" and first["rank"]["total"] == 1
+        assert first["previous"]["30"]["total"] == 12
+        assert first["previous"]["90"] is None
+        assert first["gains"]["skills"] == [{"metric": "runecrafting", "gain": days}]
+        assert "member_id" not in first
+    assert response.headers["Cache-Control"] == "private, no-store"
+    denied = client.get(url, headers={**headers, "X-Staff-Discord-Id": "nonstaff"})
+    assert denied.status_code == 403 and "rankings" not in denied.json
+    db.session.rollback()
+    newer = clan_activity.collect_daily_report(day + timedelta(days=1))
+    monkeypatch.setattr(clan_rankings, "bulk_gains", lambda lo, hi: [])
+    with pytest.raises(WomError):
+        clan_rankings.collect_rankings(newer, group)
+    assert client.get(url, headers=headers).json["rankings"] == rankings
+
+
+def test_rankings_reject_missing_efficiency_and_retry_partial_reads(monkeypatch):
+    from helper import wise_old_man as wom
+    from services.clan_rankings import member_scores
+
+    start = midnight(date(2026, 11, 1))
+    row = ranking_row(1, start, 1, 1, 1)
+    row["data"].pop(0)
+    with pytest.raises(WomError, match="Missing efficiency"):
+        member_scores([row], {1: start}, {}, start, start + timedelta(days=2))
+
+    calls = []
+
+    def fetch(url, **kwargs):
+        calls.append((url, kwargs))
+        if len(calls) == 1:
+            raise wom.requests.exceptions.ChunkedEncodingError()
+        response = wom.requests.Response()
+        response.status_code = 200
+        response._content = b"[]"
+        return response
+
+    monkeypatch.setenv("WOM_GROUP_ID", "123")
+    monkeypatch.setattr(wom.requests, "get", fetch)
+    monkeypatch.setattr(wom.time, "sleep", lambda _: None)
+    assert wom.fetch_activity_group("/bulk-gained", {"startDate": start.isoformat()}) == []
+    assert len(calls) == 2 and calls[0] == calls[1]

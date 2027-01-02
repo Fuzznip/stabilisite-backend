@@ -23,6 +23,7 @@ class ClanActivityReport(db.Model):
     fresh_snapshots = db.Column(db.Integer, nullable=False)
     windows = db.Column(JSONB, nullable=False)
     member_roster = db.Column(JSONB)
+    rankings = db.deferred(db.Column(JSONB))
 
 
 class ClanActivityInterval(db.Model):

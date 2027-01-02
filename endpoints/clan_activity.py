@@ -44,8 +44,13 @@ def clan_activity():
     ).scalar()
     comparison = build_comparison(mode, today, first_day, latest.report_date if latest else None)
     if latest is None:
-        return private_response({"latest": None, "history": [], "monthly": [], "comparison": comparison})
+        return private_response({"latest": None, "history": [], "monthly": [], "rankings": None, "comparison": comparison})
 
+    # The daily report may already be visible while WOM comparisons are running.
+    rankings = db.session.query(ClanActivityReport.rankings).filter(
+        ClanActivityReport.report_date <= latest.report_date,
+        ClanActivityReport.rankings.is_not(None),
+    ).order_by(ClanActivityReport.report_date.desc()).limit(1).scalar()
     cutoff = today - timedelta(days=29)
     history = db.session.query(
         ClanActivityReport.report_date,
@@ -67,6 +72,7 @@ def clan_activity():
             "windows": latest.windows,
         },
         "monthly": monthly_history(),
+        "rankings": rankings,
         "history": [
             {"date": day.isoformat(), "active_7": active_7, "active_30": active_30}
             for day, active_7, active_30 in history

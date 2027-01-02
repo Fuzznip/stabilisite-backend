@@ -64,7 +64,12 @@ def fetch_activity_group(path="", params=None):
     url = f"{WOM_API}/groups/{group_id}{path}"
     headers = {**_headers("stability-clan-activity"), "Accept-Encoding": "identity"}
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=45)
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=45)
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+            # A single truncated bulk response would otherwise discard all comparisons.
+            time.sleep(5)
+            response = requests.get(url, params=params, headers=headers, timeout=45)
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "15")
             time.sleep(min(60, max(1, int(delay))) if delay.isdecimal() else 15)

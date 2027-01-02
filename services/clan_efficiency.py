@@ -1,4 +1,4 @@
-"""Monthly Wise Old Man group gains. Never fetch WOM from a staff page request."""
+"""Wise Old Man group gains. Never fetch WOM from a staff page request."""
 
 import math
 import time
@@ -19,13 +19,9 @@ def timestamp(value):
     return stamp.astimezone(timezone.utc)
 
 
-def summarize_month(rows, joined, links, start, end):
-    """Count progress once per known owner, but include all comparable account gains."""
-    totals = {"ehp": 0.0, "ehb": 0.0}
-    measured = set()
+def comparable_gains(rows, joined, start, end):
+    """Validate each source pair and yield positive deltas and measured zeroes."""
     seen = set()
-    active = set()
-    comparable = linked = 0
     try:
         if not isinstance(rows, list):
             raise ValueError("Expected group gains")
@@ -42,23 +38,34 @@ def summarize_month(rows, joined, links, start, end):
             ranked = [m for m in row["data"] if m["start"] >= 0 and m["end"] >= 0]
             if not ranked:
                 continue
-            comparable += 1
-            owner = links.get(str(player))
-            if owner:
-                linked += 1
-            metrics = set()
+            metrics = {}
             for metric in ranked:
                 key, gain = metric["metric"], metric["gained"]
                 if key in metrics or not math.isfinite(gain):
                     raise ValueError("Invalid WOM gain")
-                metrics.add(key)
-                if key in totals:
-                    measured.add(key)
-                    totals[key] += max(0, gain)
-                elif gain > 0 and owner:
-                    active.add(owner["member_id"])
+                metrics[key] = max(0, gain)
+            yield player, metrics
     except (KeyError, TypeError, ValueError, OverflowError) as error:
-        raise WomError("Invalid monthly WOM gains") from error
+        raise WomError("Invalid WOM group gains") from error
+
+
+def summarize_month(rows, joined, links, start, end):
+    """Count progress once per known owner, but include all comparable account gains."""
+    totals = {"ehp": 0.0, "ehb": 0.0}
+    measured = set()
+    active = set()
+    comparable = linked = 0
+    for player, metrics in comparable_gains(rows, joined, start, end):
+        comparable += 1
+        owner = links.get(str(player))
+        if owner:
+            linked += 1
+        for key, gain in metrics.items():
+            if key in totals:
+                measured.add(key)
+                totals[key] += gain
+            elif gain > 0 and owner:
+                active.add(owner["member_id"])
     return {
         "month": start.date().replace(day=1), "start_at": start, "end_at": end,
         "active_members": len(active) if linked else None,
@@ -68,9 +75,7 @@ def summarize_month(rows, joined, links, start, end):
     }
 
 
-def collect_months(links, today=None):
-    """Refresh through yesterday UTC and backfill missing months, newest first."""
-    cutoff = midnight(today or datetime.now(timezone.utc).date())
+def activity_group():
     group = fetch_activity_group()
     try:
         created = timestamp(group["createdAt"])
@@ -83,6 +88,20 @@ def collect_months(links, today=None):
     except (KeyError, ValueError, TypeError) as error:
         raise WomError("Invalid activity group membership") from error
 
+    return created, joined
+
+
+def bulk_gains(start, end):
+    time.sleep(3.4)  # Pace group reads even on an unkeyed worker.
+    return fetch_activity_group("/bulk-gained", {
+        "startDate": start.isoformat(), "endDate": end.isoformat(),
+    })
+
+
+def collect_months(links, today=None, group=None):
+    """Refresh through yesterday UTC and backfill missing months, newest first."""
+    cutoff = midnight(today or datetime.now(timezone.utc).date())
+    created, joined = group or activity_group()
     with db.session.begin():
         saved = {
             row.month: row for row in db.session.query(
@@ -94,10 +113,7 @@ def collect_months(links, today=None):
         month = shift_month(end.date(), -1 if end.day == 1 else 0)
         start = max(created, midnight(month))
         if month not in saved or saved[month].end_at < end:
-            time.sleep(3.4)  # Pace initial history reads, including on an unkeyed worker.
-            rows = fetch_activity_group("/bulk-gained", {
-                "startDate": start.isoformat(), "endDate": end.isoformat(),
-            })
+            rows = bulk_gains(start, end)
             data = summarize_month(rows, joined, links, start, end)
             if month in saved and saved[month].comparable_accounts and not data["comparable_accounts"]:
                 raise WomError("No comparable gains returned for a previously collected month")

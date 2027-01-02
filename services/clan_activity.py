@@ -131,6 +131,13 @@ def record_observations(matching, links):
         db.session.execute(insert(ClanActivityInterval), intervals)
 
 
+@dataclass(frozen=True)
+class DailyCollection:
+    collected_at: datetime
+    roster: dict
+    categories: dict
+
+
 def collect_daily_report(collected_at=None):
     payload = fetch_group_bulk_hiscores()
     collected_at = collected_at or datetime.now(timezone.utc)
@@ -193,4 +200,13 @@ def collect_daily_report(collected_at=None):
             },
         ))
     logger.info("Collected clan activity for %s; %d/%d fresh snapshots", collected_at.date(), fresh_snapshots, len(rows))
-    return roster["links"]
+    # Bulk gains are flat. Use WOM’s hiscores schema to classify even counters
+    # that are unranked on some accounts, including newly introduced content.
+    categories = {
+        metric: category
+        for entry in payload if entry["data"] is not None
+        for category in METRIC_FIELDS
+        for metric in entry["data"]["data"][category]
+        if metric not in EXCLUDED_METRICS
+    }
+    return DailyCollection(collected_at, roster, categories)
