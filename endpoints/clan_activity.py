@@ -42,7 +42,9 @@ def clan_activity():
     first_day = db.session.query(func.min(ClanActivityReport.report_date)).filter(
         ClanActivityReport.member_roster.is_not(None)
     ).scalar()
-    comparison = build_comparison(mode, today, first_day, latest.report_date if latest else None)
+    # Match the YTD cutoff to the last published UTC day between cron runs.
+    as_of = latest.report_date if latest and mode == "ytd" else today
+    comparison = build_comparison(mode, as_of, first_day, latest.report_date if latest else None)
     if latest is None:
         return private_response({"latest": None, "history": [], "monthly": [], "rankings": None, "comparison": comparison})
 

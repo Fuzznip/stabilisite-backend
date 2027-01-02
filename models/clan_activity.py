@@ -51,3 +51,15 @@ class ClanActivityMonth(db.Model):
     eligible_accounts = db.Column(db.Integer, nullable=False)
     ehp = db.Column(db.Numeric(14, 2))
     ehb = db.Column(db.Numeric(14, 2))
+
+
+class ClanActivityMonthEvidence(db.Model):
+    """Reconstructed snapshots stay separate from recorded daily membership."""
+
+    __tablename__ = "clan_activity_month_evidence"
+
+    month = db.Column(db.Date, primary_key=True)
+    aligned_ytd = db.Column(db.Boolean, primary_key=True)
+    start_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    end_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    data = db.Column(JSONB, nullable=False)

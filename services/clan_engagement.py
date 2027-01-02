@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 
 from app import db
-from models.clan_activity import ClanActivityInterval, ClanActivityReport
+from models.clan_activity import ClanActivityInterval, ClanActivityMonthEvidence, ClanActivityReport
 
 FRESHNESS = timedelta(hours=36)
 CATEGORIES = ("skills", "raids", "bosses", "activities")
@@ -242,12 +242,49 @@ def period_metrics(current, retained):
     }
 
 
+def reconstructed_period(period, cache):
+    """Union linked owners across disjoint months. Never count a partial year as complete."""
+    members = {}
+    pairs = []
+    cursor = period.start
+    unlinked = None
+    while cursor < period.end:
+        stop = min(shift_month(cursor, 1), period.end)
+        row = cache.get((midnight(cursor), midnight(stop)))
+        if row is None or not row.data["pairs"]:
+            return None
+        last = stop - timedelta(days=1)
+        unlinked = row.data["unlinked"]
+        for owner, profile in row.data["members"].items():
+            first = members[owner][1] if owner in members else date.fromisoformat(profile["first"])
+            members[owner] = (profile, first, last)
+        for owner, before, after, gains in row.data["pairs"]:
+            pairs.append((owner, datetime.fromisoformat(before), datetime.fromisoformat(after), gains))
+        cursor = stop
+    if not members:
+        return None
+    return PeriodData(period, members, member_evidence(pairs, members), unlinked, True, last)
+
+
 def build_comparison(mode, today, first_day, last_day):
     periods = comparison_periods(today, mode)
-    loaded = {}
-    for period in periods:
-        if period not in loaded:
-            loaded[period] = load_period(period, first_day, last_day)
+    loaded = {p: load_period(p, first_day, last_day) for p in dict.fromkeys(periods)}
+    reconstructed = False
+    # Keep both sides on one basis, including the periods used for retention.
+    # Use recorded membership as soon as both selected periods are covered.
+    if not all(loaded[p].complete and loaded[p].evidence for p in periods[:2]):
+        cache = {
+            (row.start_at, row.end_at): row
+            for row in ClanActivityMonthEvidence.query.filter(
+                ClanActivityMonthEvidence.month >= min(p.start for p in periods),
+                ClanActivityMonthEvidence.month < periods[0].end,
+            )
+        }
+        history = {p: reconstructed_period(p, cache) for p in loaded}
+        if history[periods[0]]:
+            reconstructed = True
+            for period, data in history.items():
+                loaded[period] = data or PeriodData(period, {}, {}, None, False, None)
     current, prior, preceding, prior_preceding = [loaded[period] for period in periods]
     current_retention, eligible = retention(current, preceding)
     prior_retention, _ = retention(prior, prior_preceding)
@@ -255,7 +292,14 @@ def build_comparison(mode, today, first_day, last_day):
 
     candidates = {member_id for member_id in active - preceding_active if preceding.complete and preceding.covers(member_id)}
     previously_active = set()
-    if candidates:
+    if candidates and reconstructed:
+        # Earlier complete monthly pairs can establish a return, never a specific week.
+        for (pairs,) in db.session.query(ClanActivityMonthEvidence.data["pairs"]).filter(
+            ClanActivityMonthEvidence.aligned_ytd.is_(False),
+            ClanActivityMonthEvidence.end_at <= midnight(preceding.period.start),
+        ).yield_per(6):
+            previously_active.update(owner for owner, _, _, gains in pairs if gains and owner in candidates)
+    elif candidates:
         previously_active = {
             row[0] for row in db.session.query(ClanActivityInterval.member_id).filter(
                 ClanActivityInterval.member_id.in_(candidates),
@@ -289,13 +333,13 @@ def build_comparison(mode, today, first_day, last_day):
             "member_id": member_id,
             "rsn": profile["rsn"],
             "status": status,
-            "weeks": len(item.weeks) if item else None,
-            "last_gain_at": item.last_gain_at.isoformat() if item and item.last_gain_at else None,
+            "weeks": len(item.weeks) if item and not reconstructed else None,
+            "last_gain_at": item.last_gain_at.isoformat() if item and item.last_gain_at and not reconstructed else None,
             "gains": {category: gains[:3] for category, gains in top_gains(item.gains if item else {}).items()},
         })
     cohort = {
         member_id for member_id, (profile, _, _) in current.members.items()
-        if profile["joined_on"]
+        if not reconstructed and profile["joined_on"]
         and current.period.start <= date.fromisoformat(profile["joined_on"]) < current.period.end
         and date.fromisoformat(profile["joined_on"]) + timedelta(days=29) <= last_day
         and first_day <= date.fromisoformat(profile["joined_on"])
@@ -315,9 +359,11 @@ def build_comparison(mode, today, first_day, last_day):
                     activated.add(member_id)
 
     return {
+        "source": "wom" if reconstructed else "daily",
         "current": period_metrics(current, current_retention),
         "prior": period_metrics(prior, prior_retention),
         "history_started": first_day.isoformat() if first_day else None,
+        "movement_available": preceding.complete and bool(preceding.evidence),
         "movement": movement,
         "active_months": active_months if mode in ("quarter", "year") and current.evidence else None,
         "new_member_activation": {"activated": len(activated), "eligible": len(comparable_joiners)}

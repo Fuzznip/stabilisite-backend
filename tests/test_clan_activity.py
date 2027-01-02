@@ -398,3 +398,127 @@ def test_rankings_reject_missing_efficiency_and_retry_partial_reads(monkeypatch)
     monkeypatch.setattr(wom.time, "sleep", lambda _: None)
     assert wom.fetch_activity_group("/bulk-gained", {"startDate": start.isoformat()}) == []
     assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def test_rebuild_existing_months_without_rewriting_chart_or_daily_history(client, monkeypatch):
+    from services import clan_efficiency as efficiency
+    from services.clan_activity import DailyCollection
+    from models.clan_activity import ClanActivityMonth, ClanActivityMonthEvidence
+
+    day = date(2027, 1, 1)
+    created = midnight(date(2026, 7, 1))
+    roster = {
+        "members": {n: {"rsn": n, "joined_on": None} for n in ("a", "b", "c")},
+        "links": {str(i): {"member_id": owner} for i, owner in enumerate(("a", "a", "b", "c"), 1)},
+        "unlinked_accounts": 1,
+    }
+    group = (created, {1: created, 2: created, 3: created, 4: midnight(date(2026, 12, 4)), 5: created})
+    collection = DailyCollection(midnight(day), roster, {"attack": "skills", "chambers_of_xeric": "bosses"})
+    db.session.add(ClanActivityMonth(month=date(2026, 12, 1), start_at=midnight(date(2026, 12, 1)),
+                                     end_at=midnight(day), comparable_accounts=3, eligible_accounts=5,
+                                     active_members=2, ehp=99, ehb=20))
+    db.session.commit()
+    calls = []
+
+    def fetch(start, end):
+        calls.append(start)
+        rows = []
+        for player in (1, 2, 3, 4, 5):
+            xp = 0 if player == 3 and start.month == 12 else 10
+            row = ranking_row(player, start, 1, 2, xp)
+            row["endDate"] = (end - timedelta(hours=3)).isoformat()
+            if player == 2:
+                row["data"][-1]["metric"] = "chambers_of_xeric"
+            rows.append(row)
+        return rows
+
+    monkeypatch.setattr(efficiency, "bulk_gains", fetch)
+    for _ in range(2):
+        efficiency.collect_months(roster["links"], day, group, collection)
+    assert len(calls) == 6
+    assert efficiency.monthly_history()[-1]["ehp"] == 99
+    assert not ClanActivityReport.query.count() and not ClanActivityInterval.query.count()
+    result = build_comparison("month", day, day, day)
+    current = result["current"]
+    assert result["source"] == "wom"
+    assert current["linked_members"] == 3 and current["observed_members"] == 2
+    assert current["active_members"] == 1 and current["unlinked_accounts"] == 1
+    assert current["categories"]["skills"] == current["categories"]["raids"] == 1
+    assert current["retention"] == {"eligible": 2, "retained": 1}
+    assert all(row["weeks"] is None and row["last_gain_at"] is None for row in result["members"])
+    quarter = build_comparison("quarter", day, day, day)
+    assert quarter["current"]["active_members"] == 2
+    assert quarter["active_months"] == [0, 1, 1]
+    assert quarter["current"]["retention"] == {"eligible": 2, "retained": 2}
+    assert not build_comparison("annual", day, day, day)["current"]["complete"]
+    ClanActivityMonthEvidence.query.filter_by(month=date(2026, 11, 1)).delete()
+    assert build_comparison("quarter", day, day, day)["current"]["active_members"] is None
+    assert build_comparison("month", day, day, day)["current"]["retention"] is None
+
+
+def test_bootstrap_stops_per_window_and_matches_ytd_cutoffs(client, monkeypatch):
+    from services import clan_backfill
+    from services.clan_activity import DailyCollection
+
+    day = date(2027, 1, 9)
+    start = midnight(date(2024, 1, 1))
+    group = (start, {1: start})
+    roster = {"members": {"a": {"rsn": "A", "joined_on": None}},
+              "links": {"1": {"member_id": "a"}}, "unlinked_accounts": 0}
+    collection = DailyCollection(midnight(day), roster, {"attack": "skills"})
+    for when in (day - timedelta(days=7), day):
+        db.session.add(ClanActivityReport(report_date=when, collected_at=midnight(when),
+                                         roster_count=1, fresh_snapshots=1,
+                                         windows={"7": {"active_members": 0}}, member_roster=roster))
+    db.session.commit()
+    calls = []
+
+    def fetch(lo, hi):
+        calls.append((lo, hi))
+        row = ranking_row(1, lo, 2, 1, 10)
+        row["endDate"] = (hi - timedelta(hours=1)).isoformat()
+        return [row]
+
+    monkeypatch.setattr(clan_backfill, "bulk_gains", fetch)
+    clan_backfill.bootstrap_windows(collection, group)
+    assert calls == [(midnight(day) - timedelta(days=30), midnight(day))]
+    windows = db.session.get(ClanActivityReport, day).windows
+    assert windows["7"] == {"active_members": 0}
+    assert windows["30"]["reconstructed_through"] == "2027-01-08"
+    assert windows["30"]["active_members"] == 1
+    db.session.rollback()
+    clan_backfill.aligned_months(collection, group)
+    lo, hi = midnight(date(2027, 1, 1)), midnight(day)
+    with db.session.begin():
+        clan_backfill.save_month(fetch(lo, hi), group[1], collection, lo, hi)
+    assert {end.date() for _, end in calls[1:]} == {day.replace(year=y) for y in (2025, 2026, 2027)}
+    result = build_comparison("ytd", day, day, day)
+    assert result["current"]["retention"] == {"eligible": 1, "retained": 1}
+    assert result["prior"]["retention"] == {"eligible": 1, "retained": 1}
+    assert not build_comparison("ytd", day + timedelta(days=1), day, day)["current"]["complete"]
+
+
+def test_complete_recorded_periods_take_precedence_over_wom(client):
+    from models.clan_activity import ClanActivityMonthEvidence
+
+    day = date(2027, 1, 2)
+    owner = {"rsn": "Main", "joined_on": None}
+    for first, last in [(date(2026, 11, 1), date(2026, 11, 30)), (date(2026, 12, 1), date(2026, 12, 31))]:
+        for stamp in (first, last):
+            db.session.add(ClanActivityReport(
+                report_date=stamp, collected_at=midnight(stamp), roster_count=1, fresh_snapshots=1, windows={},
+                member_roster={"members": {"a": owner}, "links": {}, "unlinked_accounts": 0},
+            ))
+        db.session.add(ClanActivityInterval(
+            player_id=1, member_id="a", previous_at=midnight(first), observed_at=midnight(last),
+            gains={"skills:attack": 4},
+        ))
+        db.session.add(ClanActivityMonthEvidence(
+            month=first, aligned_ytd=False, start_at=midnight(first), end_at=midnight(last + timedelta(days=1)),
+            data={"members": {"a": {**owner, "first": first.isoformat()}}, "unlinked": 0,
+                  "pairs": [["a", midnight(first).isoformat(), midnight(last).isoformat(), {}]]},
+        ))
+    db.session.commit()
+    result = build_comparison("month", day, date(2026, 11, 1), date(2026, 12, 31))
+    assert result["source"] == "daily" and result["current"]["active_members"] == 1
+    assert result["members"][0]["weeks"] == 1 and result["movement_available"]

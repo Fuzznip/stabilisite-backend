@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app import db
 from helper.wise_old_man import WomError, fetch_activity_group
-from models.clan_activity import ClanActivityMonth
+from models.clan_activity import ClanActivityMonth, ClanActivityMonthEvidence
 from services.clan_engagement import midnight, shift_month
 
 
@@ -98,7 +98,62 @@ def bulk_gains(start, end):
     })
 
 
-def collect_months(links, today=None, group=None):
+def observations(rows, joined, collection, start, end):
+    """One comparable pair per account. Keep a measured zero distinct from missing."""
+    links = collection.roster["links"]
+    # comparable_gains validates the dates, identity and counter values.
+    measured = dict(comparable_gains(rows, joined, start, end))
+    for row in rows:
+        player = row["player"]["id"]
+        link = links.get(str(player))
+        if not link or player not in measured:
+            continue
+        gains = {
+            f"{collection.categories[key]}:{key}": amount
+            for key, amount in measured[player].items()
+            if key in collection.categories
+        }
+        if gains:
+            yield (link["member_id"], timestamp(row["startDate"]), timestamp(row["endDate"]),
+                   {metric: value for metric, value in gains.items() if value > 0})
+
+
+def save_month(rows, joined, collection, start, end, aligned=False):
+    """Persist only linked members and their observations. Called inside the month transaction."""
+    if not rows and any(since < end for since in joined.values()):
+        raise WomError("Empty monthly WOM response")
+    roster = collection.roster
+    members = {}
+    unlinked = 0
+    for player, since in joined.items():
+        if since >= end:
+            continue
+        link = roster["links"].get(str(player))
+        if not link:
+            unlinked += 1
+            continue
+        owner = link["member_id"]
+        first = max(start, since).date().isoformat()
+        if owner not in members or first < members[owner]["first"]:
+            members[owner] = {**roster["members"][owner], "first": first}
+
+    pairs = [
+        [owner, before.isoformat(), after.isoformat(), gains]
+        for owner, before, after, gains in observations(rows, joined, collection, start, end)
+    ]
+    table = ClanActivityMonthEvidence
+    statement = insert(table).values(
+        month=start.date().replace(day=1), aligned_ytd=aligned, start_at=start, end_at=end,
+        data={"members": members, "unlinked": unlinked, "pairs": pairs},
+    )
+    db.session.execute(statement.on_conflict_do_update(
+        index_elements=["month", "aligned_ytd"],
+        set_={key: statement.excluded[key] for key in ("start_at", "end_at", "data")},
+        where=table.end_at < statement.excluded.end_at,
+    ))
+
+
+def collect_months(links, today=None, group=None, collection=None):
     """Refresh through yesterday UTC and backfill missing months, newest first."""
     cutoff = midnight(today or datetime.now(timezone.utc).date())
     created, joined = group or activity_group()
@@ -108,11 +163,15 @@ def collect_months(links, today=None, group=None):
                 ClanActivityMonth.month, ClanActivityMonth.end_at, ClanActivityMonth.comparable_accounts,
             )
         }
+        evidence = dict(db.session.query(
+            ClanActivityMonthEvidence.month, ClanActivityMonthEvidence.end_at,
+        ).filter_by(aligned_ytd=False).all()) if collection else {}
     end = cutoff
     while end > created:
         month = shift_month(end.date(), -1 if end.day == 1 else 0)
         start = max(created, midnight(month))
-        if month not in saved or saved[month].end_at < end:
+        needs_detail = collection is not None and (month not in evidence or evidence[month] < end)
+        if month not in saved or saved[month].end_at < end or needs_detail:
             rows = bulk_gains(start, end)
             data = summarize_month(rows, joined, links, start, end)
             if month in saved and saved[month].comparable_accounts and not data["comparable_accounts"]:
@@ -121,6 +180,8 @@ def collect_months(links, today=None, group=None):
             # database transaction across network calls or regress a later run.
             statement = insert(ClanActivityMonth).values(**data)
             with db.session.begin():
+                if needs_detail:
+                    save_month(rows, joined, collection, start, end)
                 db.session.execute(statement.on_conflict_do_update(
                     index_elements=["month"],
                     set_={key: statement.excluded[key] for key in data if key != "month"},
