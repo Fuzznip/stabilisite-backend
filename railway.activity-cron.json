@@ -1,0 +1,14 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "builder": "NIXPACKS",
+    "buildEnvironment": "V3"
+  },
+  "deploy": {
+    "runtime": "V2",
+    "numReplicas": 1,
+    "startCommand": "python -m cron.clan_activity",
+    "cronSchedule": "15 10 * * *",
+    "restartPolicyType": "NEVER"
+  }
+}
