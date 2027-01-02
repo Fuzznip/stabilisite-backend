@@ -4,6 +4,7 @@ Wise Old Man only knows what the clan last synced to it from the in-game
 RuneLite plugin, so the list is as fresh as the last sync, not live.
 """
 import os
+import time
 from typing import List, Optional, TypedDict
 
 import requests
@@ -13,7 +14,7 @@ USER_AGENT = "stability-clan-roster"
 
 
 class WomError(Exception):
-    """Wise Old Man couldn't be read; the roster must be left as it is."""
+    """Wise Old Man could not be read."""
 
 
 class WomMember(TypedDict):
@@ -22,8 +23,8 @@ class WomMember(TypedDict):
     role: str
 
 
-def _headers() -> dict:
-    headers = {"User-Agent": USER_AGENT}
+def _headers(user_agent=USER_AGENT) -> dict:
+    headers = {"User-Agent": user_agent}
     if os.getenv("WOM_API_KEY"):
         headers["x-api-key"] = os.getenv("WOM_API_KEY")
     return headers
@@ -48,6 +49,35 @@ def fetch_group_members() -> Optional[List[WomMember]]:
         ]
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as error:
         raise WomError(f"Wise Old Man group {group_id} could not be read ({type(error).__name__})") from error
+
+
+def fetch_group_bulk_hiscores():
+    """Read the group's current snapshots without asking WOM to update players."""
+    return fetch_activity_group("/bulk-hiscores")
+
+
+def fetch_activity_group(path="", params=None):
+    """Read group metadata or bulk activity with bounded rate-limit retry."""
+    group_id = os.getenv("WOM_GROUP_ID")
+    if not group_id or not group_id.isdecimal():
+        raise WomError("WOM_GROUP_ID must be set to the clan's numeric WOM group ID")
+    url = f"{WOM_API}/groups/{group_id}{path}"
+    headers = {**_headers("stability-clan-activity"), "Accept-Encoding": "identity"}
+    try:
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=45)
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+            # A single truncated bulk response would otherwise discard all comparisons.
+            time.sleep(5)
+            response = requests.get(url, params=params, headers=headers, timeout=45)
+        if response.status_code == 429:
+            delay = response.headers.get("Retry-After", "15")
+            time.sleep(min(60, max(1, int(delay))) if delay.isdecimal() else 15)
+            response = requests.get(url, params=params, headers=headers, timeout=45)
+        response.raise_for_status()
+        return response.json()
+    except (requests.exceptions.RequestException, ValueError) as error:
+        raise WomError(f"Wise Old Man group activity could not be read ({type(error).__name__})") from error
 
 
 class WomGain(TypedDict):

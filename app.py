@@ -138,6 +138,7 @@ def require_api_key():
 
 # Needed to auto generate tables using SQLAlchemy
 from models import models, stability_party_3, bingo, new_events, calendar_entries, clan_roster
+from models import clan_activity
 from models.trial_board import metadata as trial_board_metadata
 for table in trial_board_metadata.sorted_tables:
     table.to_metadata(db.metadata)
@@ -145,6 +146,7 @@ for table in trial_board_metadata.sorted_tables:
 # make app aware of all endpoints
 from endpoints import users, announcements, splits, applications, diary, ranks, raid_tier, discord_management, collection_log
 from endpoints import trial_board, trial_board_site, clan_departures, verification
+from endpoints import clan_activity as clan_activity_endpoints
 from endpoints import clan_roster as clan_roster_endpoints
 from endpoints.events import item_whitelist, submit, sp3_moderation, sp3_game, events, items, bingo
 from endpoints.v2 import events as v2_events, teams, triggers, tiles, tasks, challenges, actions, statuses, conquest, botw, clog, raids, calendar_entries, platinums, bingo_drops, event_test
