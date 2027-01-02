@@ -1,5 +1,5 @@
 """
-Drops that used to go missing: shared with another event, or landing together.
+Drops that used to go missing or count twice: shared with another event, landing together, or reported twice.
 
 conftest.py drops the new_stability schema in whatever database DATABASE_URL
 points at, so this file refuses to run unless that is a *_test database.
@@ -19,7 +19,7 @@ from event_handlers.bingo import bingo
 from event_handlers.event_handler import EventHandler, EventSubmission
 from models.models import Users
 from models.new_events import (
-    Action, BotwBoss, Challenge, ChallengeStatus, Event, Region, Task, TaskStatus, Team, TeamMember, Territory, Tile, Trigger,
+    Action, BotwBoss, Challenge, ChallengeProof, ChallengeStatus, Event, Region, Task, TaskStatus, Team, TeamMember, Territory, Tile, Trigger,
 )
 
 NOW = datetime.now(timezone.utc)
@@ -66,9 +66,9 @@ def team():
         db.session.commit()
 
 
-def submission(item, request_id=None):
-    return EventSubmission(rsn="Player", id=None, trigger=item, source="Boss", quantity=1, totalValue=0,
-                           img_path=None, type="LOOT", request_id=request_id or str(uuid.uuid4()))
+def submission(item, request_id=None, rsn="Player", type="LOOT"):
+    return EventSubmission(rsn=rsn, id=None, trigger=item, source="PET" if type == "PET" else "Boss", quantity=1,
+                           totalValue=0, img_path=None, type=type, request_id=request_id or str(uuid.uuid4()))
 
 
 def progress(team):
@@ -134,3 +134,51 @@ def test_a_drop_that_fails_halfway_can_be_sent_again(team, monkeypatch):
     assert ChallengeStatus.query.count() == 0
     EventHandler.handle_event(submission("Item 0", "retry"))
     assert progress(team) == 1
+
+
+@pytest.mark.parametrize("types", [("LOOT", "PET"), ("PET", "LOOT")])
+def test_a_pet_reported_as_loot_and_as_a_pet_counts_once(team, types):
+    for type in types:
+        bingo.bingo_handler(submission("Item 0", type=type))
+    assert progress(team) == 1
+    assert ChallengeProof.query.count() == 1
+
+
+def test_both_reports_of_a_pet_landing_together_count_once(team):
+    db.session.commit()
+
+    def send(type):
+        with app.app_context():
+            bingo.bingo_handler(submission("Item 0", type=type))
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(send, ("LOOT", "PET")))
+    assert progress(team) == 1
+
+
+def test_a_pet_still_counts_on_a_boss_only_challenge_when_its_loot_comes_second(team):
+    Trigger.query.filter_by(name="Item 0").one().source = "Boss"
+    db.session.commit()
+    for type in ("PET", "LOOT"):
+        bingo.bingo_handler(submission("Item 0", type=type))
+    assert progress(team) == 1
+
+
+def test_separate_pets_all_count(team):
+    other = add(Users(id=uuid.uuid4(), discord_id="2", runescape_name="Other", alt_names=[], is_member=True,
+                      is_active=True, rank="Member"))
+    add(TeamMember(team_id=team.id, user_id=other.id))
+    db.session.commit()
+
+    bingo.bingo_handler(submission("Item 0", type="PET"))
+    bingo.bingo_handler(submission("Item 0", type="LOOT", rsn="Other"))  # another player's
+    bingo.bingo_handler(submission("Item 1", type="LOOT"))  # a different pet
+    Action.query.update({Action.date: Action.date - timedelta(hours=1)})
+    db.session.commit()
+    bingo.bingo_handler(submission("Item 0", type="LOOT"))  # the same pet again, later
+    assert progress(team) == 4
+
+
+def test_the_same_loot_twice_in_a_row_counts_twice(team):
+    for _ in range(2):
+        bingo.bingo_handler(submission("Item 0"))
+    assert progress(team) == 2

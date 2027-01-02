@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from app import db
 from event_handlers.event_handler import EventSubmission, NotificationField, NotificationResponse, NotificationAuthor
 from helper.user_lookup import resolve_user
@@ -12,7 +12,12 @@ from models.new_events import (
 )
 
 import logging
-from sqlalchemy import text
+from sqlalchemy import func, text
+
+# Dink can report one pet twice, as loot and as a pet, seconds apart and in either order.
+# Two minutes also covers a report the Dink server had to send again.
+PET_REPORTS = {"LOOT": "PET", "PET": "LOOT"}
+PET_REPORT_WINDOW = timedelta(minutes=2)
 
 
 def trigger_matches(trigger: Trigger | None, submission: EventSubmission) -> bool:
@@ -70,6 +75,22 @@ def process_submission_for_team(event: Event, submission: EventSubmission, team:
     return completed_task_tile_indices
 
 
+def _pet_already_counted(challenge_status: ChallengeStatus, action: Action) -> bool:
+    """Whether this challenge counted the same pet from Dink's other report of it."""
+    other_type = PET_REPORTS.get(action.type)
+    if not other_type:
+        return False
+    return db.session.query(
+        ChallengeProof.query.join(Action, Action.id == ChallengeProof.action_id).filter(
+            ChallengeProof.challenge_status_id == challenge_status.id,
+            Action.player_id == action.player_id,
+            Action.type == other_type,
+            func.lower(Action.name) == action.name.lower(),
+            Action.date >= action.date - PET_REPORT_WINDOW,
+        ).exists()
+    ).scalar()
+
+
 def update_challenge_progress(team: Team, task: Task | None, challenge: Challenge, action: Action, submission: EventSubmission) -> bool:
     """
     Update progress for a challenge and return True if the task was completed as a result.
@@ -92,6 +113,10 @@ def update_challenge_progress(team: Team, task: Task | None, challenge: Challeng
         )
         db.session.add(challenge_status)
         db.session.flush()  # Flush to get the ID for the proof
+
+    if _pet_already_counted(challenge_status, action):
+        logging.info(f"[BINGO] {action.name!r} already counted from its other report, skipping challenge {challenge.id}")
+        return False
 
     # Add proof (link to action)
     proof = ChallengeProof(
